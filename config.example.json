@@ -1,0 +1,33 @@
+{
+  "host": "your-ts3-server.example.com",
+  "queryPort": 10011,
+  "serverPort": 9987,
+  "username": "serveradmin",
+  "password": "your-serverquery-password",
+  "nickname": "WebBot",
+  "pokeMessage": "",
+  "server": {
+    "port": 3100,
+    "internalBaseUrl": "http://ts3-web:3100"
+  },
+  "auth": {
+    "password": "changeme",
+    "cookieSecret": "replace-with-a-random-32-char-secret",
+    "cookieMaxAgeDays": 30
+  },
+  "audioBot": {
+    "baseUrl": "http://ts3audiobot:58913",
+    "botId": "0",
+    "token": "",
+    "defaultNickname": "🎵 音乐电台",
+    "defaultVolume": 50
+  },
+  "music": {
+    "ncmApiUrl": "http://ncm-api:3000",
+    "qqMusicApiUrl": "http://qqmusic-api:3300",
+    "ytDlpPath": "yt-dlp",
+    "ffmpegPath": "ffmpeg",
+    "maxUploadSizeMb": 100,
+    "autoPauseIdleSeconds": 60
+  }
+}

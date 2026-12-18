@@ -1,0 +1,54 @@
+# Nginx 反向代理配置模板（支持 HTTPS、SSE 实时同步、VoiceMeeter WSS 推流与 100MB 上传）
+# 将 ts.example.com 与证书路径替换为你自己的域名和 SSL 证书路径
+
+map $http_upgrade $ts3web_connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ts.example.com;
+
+    ssl_certificate /etc/nginx/ssl/ts.example.com/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/ts.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    # 允许上传无损 FLAC / 大音频文件（最高 100MB）
+    client_max_body_size 100m;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Port $server_port;
+
+    # 页面与普通 REST API
+    location / {
+        proxy_pass http://127.0.0.1:3100;
+        proxy_read_timeout 120s;
+    }
+
+    # SSE 实时事件流（必须关闭缓冲，否则多人状态同步会延迟或断开）
+    location = /api/ts3/events {
+        proxy_pass http://127.0.0.1:3100;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        chunked_transfer_encoding on;
+    }
+
+    # VoiceMeeter / 本地麦克风 WebSocket 实时推流通道
+    location /ws/live {
+        proxy_pass http://127.0.0.1:3100;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $ts3web_connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

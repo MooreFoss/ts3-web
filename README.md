@@ -1,36 +1,129 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ts3-web — TeamSpeak 3 音乐点歌台 & 实时管理控制台
 
-## Getting Started
+基于 **Vite 6 + React 19 + Tailwind CSS v4 + Hono (Node 22+)** 的现代轻量全栈 TeamSpeak 3 Web 管理与音乐点歌系统，配合 **TS3AudioBot** 实现高音质 Opus Music 推流、多平台点歌、持久化曲库与音效板、以及 **VoiceMeeter / 本地麦克风网页实时推流**。
 
-First, run the development server:
+---
+
+## 核心功能
+
+### 1. 六大音乐来源
+- **网易云音乐**：对接 `moefurina/ncm-api` 容器，支持搜索、链接点歌、**网页 App 扫码登录**或手动粘贴 `MUSIC_U` 解锁黑胶 VIP 完整曲目。
+- **QQ 音乐**：内置基于 [`L-1124/QQMusicApi`](https://github.com/L-1124/QQMusicApi)（`qqmusic-api-python`）的 FastAPI 微服务，支持搜索、多音质降级取链、**网页 QQ / 微信扫码登录**与凭据自动刷新持久化。
+- **哔哩哔哩（B站）**：支持关键词搜索、完整链接、`b23.tv` 短链、纯 `BV号` 与分 P（`?p=2`）；开播时由 `yt-dlp` 仅提取纯音频轨并经服务端自动注入防盗链 `Referer` 与可选 `SESSDATA` 流式中转。
+- **音频直链 / 网络电台**：支持 MP3 / FLAC / OGG / WAV / M3U8 直链播放（内置防 SSRF 校验）。
+- **本地持久曲库 & 音效板（Soundboard）**：支持拖拽上传音频（上限 100MB），`music-metadata` 自动解析歌名/歌手/时长并持久化保存在 `./data/`；点击音效板按钮自动 **记录当前歌曲进度 → 插播音效 → 播完断点续播原歌**。
+- **VoiceMeeter / 本地麦克风网页实时推流**：HTTPS 网页枚举本机音频输入设备（自动优先识别 VoiceMeeter 虚拟总线），强制关闭浏览器降噪/回声消除/AGC 保留 **48kHz 立体声**，配实时音量电平表与静音开关，经 WSS `/ws/live` → FFmpeg 低延迟转码 Ogg/Opus 推送到独立音乐 Bot，与你的说话人声彻底分离。
+
+### 2. 播控、历史与音质优化
+- **跨平台动态响度均衡（默认开启）**：服务端通过 FFmpeg **EBU R128 (`loudnorm=I=-16:TP=-1.5:LRA=11`)** 统一各平台输出响度并防止切歌峰值炸麦；播控栏支持一键切换「响度均衡 / 原声直通」，设置中可自定义目标 LUFS（-24 ~ -10），支持无缝进度条 Seek。
+- **持久化本地播放历史**：新歌开播自动去重置顶记录至 `./data/db.json`（最多保留 100 首，容器重启不丢），支持在「点歌与队列」中一键切到「播放历史」重新入队或重播，多端 SSE 实时同步。
+- **TS3 深度联动**：
+  - 在线用户列表支持一键 **🎵 召唤音乐 Bot 到该频道**，且 ServerQuery `WebBot` 自动跟随移动至同一频道；
+  - 切歌自动同步音乐 Bot **头像**（封面经 FFmpeg 压缩为 300×300 JPEG，兼容 B站防盗链与本地音频内嵌封面）、**昵称**（按 TS3 30 字节 UTF-8 上限安全截断 + 节流防洪）与 **描述**；
+  - 频道内无真人超过 60 秒（可配置）自动暂停；
+  - 多人打开网页通过 `/api/ts3/events` SSE 实时同步在线状态、聊天消息、音乐进度、队列、曲库与历史。
+
+### 3. TS 聊天框指令
+
+在音乐 Bot 所在频道（或私聊 `WebBot` / 服务器消息）均可使用，支持中英文感叹号（`!` / `！`）：
+
+| 指令 | 别名 | 说明 |
+| :--- | :--- | :--- |
+| `!play <歌名或链接>` | `!p` | 点歌入队（自动识别 B站/BV号/网易云/QQ/直链，纯文本默认搜网易云）；无参数则继续播放 |
+| `!skip` | `!s`、`!next` | 切下一首 |
+| `!pause` / `!resume` / `!stop` | — | 暂停 / 继续 / 停止 |
+| `!vol <0-100>` | `!volume` | 设置或查看音量 |
+| `!come` | `!join` | 召唤音乐 Bot（及 WebBot）到你的频道 |
+| `!np` | `!now` | 查看当前播放曲目与进度 |
+| `!queue` | `!q` | 查看当前待播队列（前 5 首） |
+| `!sfx <音效名>` | — | 插播本地音效板音效，播完自动续播原歌 |
+| `!help` | — | 查看指令帮助 |
+
+---
+
+## 快速部署（Docker Compose，推荐）
+
+### 1. 准备环境变量与 TS3AudioBot 配置
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+git clone https://github.com/MooreFoss/ts3-web.git
+cd ts3-web
+
+# 配置环境变量（填写 TS3 ServerQuery 信息、网页密码 AUTH_PASSWORD 和随机 AUTH_SECRET）
+cp .env.example .env
+sed -i "s/^AUTH_SECRET=.*/AUTH_SECRET=$(openssl rand -hex 32)/" .env
+nano .env
+
+# 初始化 TS3AudioBot 免交互配置
+mkdir -p data/ts3audiobot/bots/default data/qqmusic data/uploads
+cp deploy/ts3audiobot/ts3audiobot.toml.example data/ts3audiobot/ts3audiobot.toml
+cp deploy/ts3audiobot/rights.toml.example data/ts3audiobot/rights.toml
+cp deploy/ts3audiobot/bot.toml.example data/ts3audiobot/bots/default/bot.toml
+# 编辑 data/ts3audiobot/bots/default/bot.toml，填写 TS3 服务器地址（及可选进入密码 server_password.pw）
+nano data/ts3audiobot/bots/default/bot.toml
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2. 启动全套 4 个容器
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+docker compose up -d --build
+docker compose ps
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+服务默认绑定宿主机 `127.0.0.1:3100`。`TS3AudioBot`（`58913`）、`ncm-api`（`3000`）和 `qqmusic-api`（`3300`）仅暴露在 Docker 内部桥接网络中。
 
-## Learn More
+### 3. 配置 HTTPS 反向代理（VoiceMeeter 推流必需）
 
-To learn more about Next.js, take a look at the following resources:
+浏览器仅允许在 **HTTPS** 域名或 `http://localhost` 下调用麦克风 / VoiceMeeter 设备。参考模板 [deploy/nginx/ts3-web.conf.example](deploy/nginx/ts3-web.conf.example) 配置 Nginx（已预置 SSE 禁缓冲、`/ws/live` WebSocket 升级与 `100m` 上传上限）。
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+---
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## 本地开发
 
-## Deploy on Vercel
+```bash
+cp config.example.json config.json
+# 编辑 config.json 填入你的 TS3 服务器配置
+npm install
+npm run dev
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- 前端 Vite 开发服务：`http://localhost:5173`
+- 后端 Hono API / SSE / WS：`http://localhost:3100`
+- 类型检查与构建：`npm run typecheck && npm run build`
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+---
+
+## 目录结构
+
+```text
+ts3-web/
+├── config.example.json          # 基础配置模板（本地运行可复制为 config.json）
+├── .env.example                 # Docker 部署环境变量模板
+├── Dockerfile                   # ts3-web 镜像（Node 22 + FFmpeg + yt-dlp）
+├── docker-compose.yml           # 编排 ts3-web + ts3audiobot + ncm-api + qqmusic-api
+├── src/
+│   ├── shared/types.ts          # 前后端共享类型
+│   ├── server/                  # Hono 后端、鉴权、TS3 ServerQuery、音源解析、响度均衡与实时流
+│   └── client/                  # React 19 前端界面与自定义玻璃拟态组件
+└── deploy/
+    ├── ts3audiobot/             # TS3AudioBot Dockerfile 及配置模板
+    ├── qqmusic-api/             # 基于 L-1124/QQMusicApi 的 FastAPI 微服务
+    └── nginx/                   # Nginx 反向代理模板
+```
+
+---
+
+## 常见问题
+
+1. **听歌时有人说话音乐会变小**
+   - 这是 TS3 客户端自带的闪避功能：打开 TS3 客户端 `工具 → 选项 (Alt+P)` → `采集` 取消勾选 **回声衰减（Echo reduction）**；检查 `插件` 中的 `Volume Control`；将 Windows `声音 → 通信` 设为 **不执行任何操作**。
+2. **音乐发闷或只有单声道**
+   - 在 TS3 客户端右键放歌频道 → 编辑频道 → 音频编解码器务必改为 **Opus Music**（质量建议 6–10）。
+3. **音乐 Bot 描述未自动更新**
+   - TS3 默认访客组缺少 `b_client_modify_own_description` 权限；在 TS3 客户端右键音乐 Bot 将其加入有该权限的服务器组即可。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。第三方音频接口仅用于个人学习与技术研究，请遵守各音乐平台的服务条款。

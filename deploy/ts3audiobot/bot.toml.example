@@ -1,0 +1,21 @@
+# 复制到 ./data/ts3audiobot/bots/default/bot.toml 后填写你的 TS3 服务器地址与密码
+
+run = true
+
+[connect]
+address = "your-ts3-server.example.com:9987"
+name = "🎵 音乐电台"
+# 如需自动进入指定频道，填写频道 ID（如 "/1"）或名称
+channel = ""
+
+# 如果你的 TS3 服务器设置了进入密码，请填入 pw 字段
+server_password = { pw = "", hashed = false, autohash = false }
+
+[audio]
+# 推荐设为 96 kbps 立体声（TS3 频道编码需设为 Opus Music）
+bitrate = 96
+
+[audio.volume]
+default = 50.0
+min = 0.0
+max = 100.0

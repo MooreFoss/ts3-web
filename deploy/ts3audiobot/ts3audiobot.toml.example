@@ -1,0 +1,30 @@
+# TS3AudioBot 全局配置（无头容器内网运行）
+
+[web]
+hosts = ["*"]
+port = 58913
+
+[web.api]
+enabled = true
+max_user_tokens = 10
+
+[web.interface]
+enabled = false
+
+[rights]
+path = "rights.toml"
+
+[configs]
+bots_path = "bots"
+send_stats = false
+
+[db]
+path = "/app/db/ts3audiobot.db"
+
+[tools.ffmpeg]
+path = "ffmpeg"
+
+[bot]
+# 由 ts3-web 统一同步高清压缩封面与中文歌名描述，避免内部代理 URL 覆盖
+generate_status_avatar = false
+set_status_description = false

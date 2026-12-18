@@ -1,0 +1,70 @@
+services:
+  ts3-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ts3-web
+    restart: unless-stopped
+    ports:
+      # 仅绑定宿主机回环 3100，由 Nginx / Caddy 反代并开启 HTTPS
+      - "127.0.0.1:3100:3100"
+    env_file:
+      - .env
+    environment:
+      PORT: "3100"
+      INTERNAL_BASE_URL: "http://ts3-web:3100"
+      AUDIOBOT_BASE_URL: "http://ts3audiobot:58913"
+      NCM_API_URL: "http://ncm-api:3000"
+      QQMUSIC_API_URL: "http://qqmusic-api:3300"
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      - ts3audiobot
+      - ncm-api
+      - qqmusic-api
+    networks:
+      - ts3-net
+
+  ts3audiobot:
+    build:
+      context: ./deploy/ts3audiobot
+      dockerfile: Dockerfile
+    container_name: ts3audiobot
+    restart: unless-stopped
+    volumes:
+      - ./data/ts3audiobot:/app/data
+      - ts3audiobot-db:/app/db
+    networks:
+      - ts3-net
+
+  ncm-api:
+    image: moefurina/ncm-api:latest
+    container_name: ts3-ncm-api
+    restart: unless-stopped
+    environment:
+      http_proxy: ""
+      https_proxy: ""
+      no_proxy: ""
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      NO_PROXY: ""
+    networks:
+      - ts3-net
+
+  qqmusic-api:
+    build:
+      context: ./deploy/qqmusic-api
+      dockerfile: Dockerfile
+    container_name: ts3-qqmusic-api
+    restart: unless-stopped
+    volumes:
+      - ./data/qqmusic:/app/data
+    networks:
+      - ts3-net
+
+networks:
+  ts3-net:
+    driver: bridge
+
+volumes:
+  ts3audiobot-db:
