@@ -11,7 +11,6 @@ import { authRoutes } from "./routes/auth.js";
 import { ts3Routes } from "./routes/ts3.js";
 import { musicRoutes } from "./routes/music.js";
 import { musicManager } from "./music/manager.js";
-import { liveStreamManager } from "./music/live-stream.js";
 import { registerChatCommands } from "./music/commands.js";
 import { voiceSessionManager } from "./ts3-voice.js";
 
@@ -107,109 +106,6 @@ app.get(
       },
       onError(_evt, ws) {
         voiceSessionManager.leave(user.id, ws, "连接异常断开").catch(() => {});
-      },
-    };
-  })
-);
-
-// VoiceMeeter / 浏览器麦克风兼容模式实时音频推流 WebSocket 入口（经由音乐 Bot 播放）
-app.get(
-  "/ws/live",
-  async (c, next) => {
-    const user = await getAuthenticatedUser(c);
-    if (!user) {
-      return c.text("Unauthorized", 401);
-    }
-    c.set("wsUser" as never, user as never);
-    return next();
-  },
-  upgradeWebSocket((c) => {
-    const user = c.get("wsUser" as never) as StoredUser;
-    let sessionToken: string | null = null;
-    let resumeOnStop = false;
-
-    return {
-      async onMessage(evt, ws) {
-        if (typeof evt.data === "string") {
-          try {
-            const msg = JSON.parse(evt.data) as {
-              type?: string;
-              deviceLabel?: string;
-              streamer?: string;
-              muted?: boolean;
-              resumeQueue?: boolean;
-            };
-
-            if (msg.type === "start") {
-              const session = liveStreamManager.createSession({
-                streamer: msg.streamer || user.username || "网页用户",
-                deviceLabel: msg.deviceLabel || "VoiceMeeter / 麦克风",
-                onStop: () => {
-                  musicManager.exitLiveMode(resumeOnStop).catch(() => {});
-                },
-              });
-              sessionToken = session.token;
-              ws.send(JSON.stringify({ type: "ready", token: session.token }));
-              musicManager.broadcastState();
-            } else if (msg.type === "mute" && sessionToken) {
-              liveStreamManager.setMuted(sessionToken, Boolean(msg.muted));
-              musicManager.broadcastState();
-            } else if (msg.type === "stop" && sessionToken) {
-              resumeOnStop = Boolean(msg.resumeQueue);
-              const tok = sessionToken;
-              sessionToken = null;
-              liveStreamManager.stopSession(tok);
-              ws.send(JSON.stringify({ type: "stopped" }));
-            }
-          } catch {
-            ws.send(JSON.stringify({ type: "error", message: "无效的控制指令" }));
-          }
-          return;
-        }
-
-        if (!sessionToken) return;
-
-        const raw = await extractBinary(evt.data);
-        if (!raw || raw.byteLength === 0) return;
-        const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-
-        const isFirstChunk = liveStreamManager.pushChunk(sessionToken, buf);
-        if (isFirstChunk) {
-          const state = liveStreamManager.getState();
-          const streamUrl = liveStreamManager.getInternalStreamUrl(sessionToken);
-          musicManager
-            .enterLiveMode(
-              streamUrl,
-              state.deviceLabel || "VoiceMeeter",
-              state.streamer || user.username || "网页用户"
-            )
-            .then(() => {
-              ws.send(JSON.stringify({ type: "streaming" }));
-            })
-            .catch((err) => {
-              const message = err instanceof Error ? err.message : String(err);
-              ws.send(JSON.stringify({ type: "error", message: `TS3AudioBot 拉流失败: ${message}` }));
-              if (sessionToken) {
-                const tok = sessionToken;
-                sessionToken = null;
-                liveStreamManager.stopSession(tok);
-              }
-            });
-        }
-      },
-      onClose() {
-        if (sessionToken) {
-          const tok = sessionToken;
-          sessionToken = null;
-          liveStreamManager.stopSession(tok);
-        }
-      },
-      onError() {
-        if (sessionToken) {
-          const tok = sessionToken;
-          sessionToken = null;
-          liveStreamManager.stopSession(tok);
-        }
       },
     };
   })

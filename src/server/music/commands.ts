@@ -110,10 +110,6 @@ async function handleTextCommand(ev: IncomingTextMessage): Promise<void> {
       case "np":
       case "now": {
         const state = musicManager.getState();
-        if (state.status === "live") {
-          await reply(ev, `🎙️ 正在实时推流: ${state.liveStream.deviceLabel || "VoiceMeeter"}`);
-          return;
-        }
         if (!state.currentTrack) {
           await reply(ev, "💤 当前没有正在播放的歌曲");
           return;

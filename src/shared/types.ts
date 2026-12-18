@@ -96,14 +96,6 @@ export interface LibraryItem {
   createdAt: number;
 }
 
-export interface LiveStreamState {
-  active: boolean;
-  streamer?: string;
-  deviceLabel?: string;
-  startedAt?: number;
-  muted: boolean;
-}
-
 export interface SfxPlaybackState {
   active: boolean;
   itemId?: string;
@@ -115,7 +107,7 @@ export interface MusicState {
   botError?: string;
   botChannelId?: string;
   botNickname: string;
-  status: "idle" | "playing" | "paused" | "live";
+  status: "idle" | "playing" | "paused";
   currentTrack: Track | null;
   /** 当前播放进度（秒） */
   position: number;
@@ -124,7 +116,6 @@ export interface MusicState {
   volume: number;
   playMode: PlayMode;
   queue: Track[];
-  liveStream: LiveStreamState;
   sfx: SfxPlaybackState;
   /** 是否开启跨平台动态响度均衡 (EBU R128 loudnorm) */
   loudnessNormalization: boolean;

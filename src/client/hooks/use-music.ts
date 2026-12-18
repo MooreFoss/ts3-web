@@ -13,7 +13,6 @@ const INITIAL_MUSIC_STATE: MusicState = {
   volume: 50,
   playMode: "order",
   queue: [],
-  liveStream: { active: false, muted: false },
   sfx: { active: false },
   loudnessNormalization: true,
   updatedAt: 0,

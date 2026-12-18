@@ -7,7 +7,6 @@ import {
   Music2,
   Pause,
   Play,
-  Radio,
   Repeat,
   Repeat1,
   Shuffle,
@@ -56,7 +55,6 @@ export default function MusicPlayerBar({
   const effectivePos = draggingPos ?? displayPos;
   const effectiveVol = localVol ?? state.volume;
   const isPlaying = state.status === "playing";
-  const isLive = state.status === "live";
   const track = state.currentTrack;
 
   const nextMode = () => {
@@ -100,9 +98,7 @@ export default function MusicPlayerBar({
       <div className="flex flex-col sm:flex-row sm:items-center gap-3.5">
         <div className="flex items-center gap-3.5 flex-1 min-w-0">
           <div className="w-14 h-14 rounded-xl overflow-hidden shrink-0 bg-gradient-to-br from-purple-500/30 to-blue-500/30 border border-white/15 flex items-center justify-center relative shadow-inner">
-            {isLive ? (
-              <Radio className="w-7 h-7 text-rose-300 animate-pulse" />
-            ) : state.sfx.active ? (
+            {state.sfx.active ? (
               <Sparkles className="w-7 h-7 text-amber-300 animate-bounce" />
             ) : track?.cover ? (
               <img
@@ -124,25 +120,6 @@ export default function MusicPlayerBar({
                 </span>
                 <p className="font-semibold text-base truncate mt-1">💥 {state.sfx.title}</p>
                 <p className="text-xs text-slate-400 truncate">播完后自动续播原曲</p>
-              </>
-            ) : isLive ? (
-              <>
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30 animate-pulse">
-                    LIVE · VoiceMeeter 推流
-                  </span>
-                  {state.liveStream.muted && (
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-500/20 text-slate-300">
-                      已静音
-                    </span>
-                  )}
-                </div>
-                <p className="font-semibold text-base truncate mt-1">
-                  {state.liveStream.deviceLabel || "本地麦克风 / VoiceMeeter"}
-                </p>
-                <p className="text-xs text-slate-400 truncate">
-                  推流人: {state.liveStream.streamer || "网页用户"}
-                </p>
               </>
             ) : track ? (
               <>
@@ -166,7 +143,7 @@ export default function MusicPlayerBar({
               <>
                 <p className="font-semibold text-base text-slate-200">暂无正在播放的歌曲</p>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  在下方搜歌、粘贴 B站/网易云链接、点音效或开启 VoiceMeeter 推流
+                  在下方搜歌、粘贴 B站/网易云/QQ音乐链接或点击音效板开始播放
                 </p>
               </>
             )}
@@ -189,33 +166,31 @@ export default function MusicPlayerBar({
       </div>
 
       {/* 定制平滑进度条 */}
-      {!isLive && (
-        <div className="flex items-center gap-3 text-[11px] text-slate-400">
-          <span className="w-10 text-right tabular-nums">{formatTrackTime(effectivePos)}</span>
-          <RangeSlider
-            value={effectivePos}
-            max={Math.max(1, state.duration || 0)}
-            disabled={!track || state.duration <= 0 || state.sfx.active}
-            accent="purple"
-            className="flex-1"
-            onChange={(v) => setDraggingPos(v)}
-            onCommit={(v) => {
-              onControl("seek", v);
-              setDraggingPos(null);
-            }}
-          />
-          <span className="w-10 tabular-nums">
-            {state.duration > 0 ? formatTrackTime(state.duration) : "--:--"}
-          </span>
-        </div>
-      )}
+      <div className="flex items-center gap-3 text-[11px] text-slate-400">
+        <span className="w-10 text-right tabular-nums">{formatTrackTime(effectivePos)}</span>
+        <RangeSlider
+          value={effectivePos}
+          max={Math.max(1, state.duration || 0)}
+          disabled={!track || state.duration <= 0 || state.sfx.active}
+          accent="purple"
+          className="flex-1"
+          onChange={(v) => setDraggingPos(v)}
+          onCommit={(v) => {
+            onControl("seek", v);
+            setDraggingPos(null);
+          }}
+        />
+        <span className="w-10 tabular-nums">
+          {state.duration > 0 ? formatTrackTime(state.duration) : "--:--"}
+        </span>
+      </div>
 
       {/* 播控与音量栏 */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
         <div className="flex items-center gap-2">
           <button
             onClick={() => onControl(isPlaying ? "pause" : "resume")}
-            disabled={isLive || (!track && state.queue.length === 0)}
+            disabled={!track && state.queue.length === 0}
             className="w-10 h-10 rounded-xl bg-gradient-to-br from-purple-500 to-indigo-500 hover:from-purple-400 hover:to-indigo-400 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center transition-all shadow-lg shadow-purple-500/25"
             title={isPlaying ? "暂停" : "播放"}
           >
@@ -224,7 +199,7 @@ export default function MusicPlayerBar({
 
           <button
             onClick={() => onControl("skip")}
-            disabled={isLive || (!track && state.queue.length === 0)}
+            disabled={!track && state.queue.length === 0}
             className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.14] disabled:opacity-40 border border-white/10 text-slate-200 flex items-center justify-center transition-colors"
             title="下一首"
           >

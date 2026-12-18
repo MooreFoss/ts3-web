@@ -1,4 +1,4 @@
-import { Bell, BellOff, LogOut, Music2, Radio, User } from "lucide-react";
+import { Bell, BellOff, LogOut, Music2, User } from "lucide-react";
 import type { UserPublic } from "@shared/types";
 
 interface HeaderProps {
@@ -6,7 +6,6 @@ interface HeaderProps {
   voiceConnected: boolean;
   hasTs3Error: boolean;
   botConnected: boolean;
-  isLive: boolean;
   notifyEnabled: boolean;
   authEnabled: boolean;
   onToggleNotify: () => void;
@@ -19,7 +18,6 @@ export default function Header({
   voiceConnected,
   hasTs3Error,
   botConnected,
-  isLive,
   notifyEnabled,
   authEnabled,
   onToggleNotify,
@@ -36,7 +34,7 @@ export default function Header({
           <div className="min-w-0">
             <h1 className="text-lg font-bold tracking-tight truncate">TeamSpeak 3 音乐与语音台</h1>
             <p className="text-xs text-slate-400 truncate">
-              网页双向语音 · 多音源点歌 · 音效板 · VoiceMeeter 极速推流
+              网页低延迟双向语音 · 多音源点歌 · 音效板 · 个人身份聊天
             </p>
           </div>
         </div>
@@ -52,19 +50,10 @@ export default function Header({
 
           {/* TS3AudioBot 状态 */}
           <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-xs">
-            {isLive ? (
-              <>
-                <Radio className="w-3.5 h-3.5 text-rose-400 animate-pulse" />
-                <span className="text-rose-300 font-medium">Bot推流中</span>
-              </>
-            ) : (
-              <>
-                <span
-                  className={`w-2 h-2 rounded-full ${botConnected ? "bg-purple-400" : "bg-amber-400"}`}
-                />
-                <span className="text-slate-300">{botConnected ? "音乐Bot在线" : "音乐Bot离线"}</span>
-              </>
-            )}
+            <span
+              className={`w-2 h-2 rounded-full ${botConnected ? "bg-purple-400" : "bg-amber-400"}`}
+            />
+            <span className="text-slate-300">{botConnected ? "音乐Bot在线" : "音乐Bot离线"}</span>
           </div>
 
           {/* 当前登录账号（点击查看 UID / 修改密码） */}

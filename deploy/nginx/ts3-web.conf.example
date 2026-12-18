@@ -1,4 +1,4 @@
-# Nginx 反向代理配置模板（支持 HTTPS、SSE 实时同步、VoiceMeeter WSS 推流与 100MB 上传）
+# Nginx 反向代理配置模板（支持 HTTPS、SSE 实时同步、网页语音 WSS 与 100MB 上传）
 # 将 ts.example.com 与证书路径替换为你自己的域名和 SSL 证书路径
 
 map $http_upgrade $ts3web_connection_upgrade {
@@ -42,7 +42,7 @@ server {
         chunked_transfer_encoding on;
     }
 
-    # 网页双向语音聊天 (/ws/voice) 与 VoiceMeeter 推流 (/ws/live) WebSocket 通道
+    # 网页双向低延迟语音聊天 (/ws/voice) WebSocket 通道
     location /ws/ {
         proxy_pass http://127.0.0.1:3100;
         proxy_set_header Upgrade $http_upgrade;

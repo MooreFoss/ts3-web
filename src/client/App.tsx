@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from "react";
-import { ListMusic, MessageSquare, Mic, Settings, Sparkles } from "lucide-react";
+import { ListMusic, MessageSquare, Settings, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import type { ClientInfo } from "@shared/types";
 import * as api from "@/lib/api";
@@ -17,10 +17,9 @@ import MessagePanel from "@/components/MessagePanel";
 import MusicPlayerBar from "@/components/MusicPlayerBar";
 import MusicQueueTab from "@/components/MusicQueueTab";
 import SoundboardTab from "@/components/SoundboardTab";
-import VoiceMeeterTab from "@/components/VoiceMeeterTab";
 import MusicSettingsTab from "@/components/MusicSettingsTab";
 
-type ActiveTab = "queue" | "soundboard" | "voicemeeter" | "messages" | "settings";
+type ActiveTab = "queue" | "soundboard" | "messages" | "settings";
 
 export default function App() {
   const auth = useAuth();
@@ -230,16 +229,6 @@ export default function App() {
       badge: music.library.length || undefined,
     },
     {
-      id: "voicemeeter",
-      label: "VoiceMeeter 推流",
-      icon: <Mic className="w-4 h-4" />,
-      badge:
-        music.state.liveStream.active ||
-        (voice.state.connected && voice.state.audioMode === "music")
-          ? "LIVE"
-          : undefined,
-    },
-    {
       id: "messages",
       label: "消息面板",
       icon: <MessageSquare className="w-4 h-4" />,
@@ -259,7 +248,6 @@ export default function App() {
         voiceConnected={voice.state.connected}
         hasTs3Error={Boolean(ts3.error)}
         botConnected={music.state.botConnected}
-        isLive={music.state.status === "live"}
         notifyEnabled={notify.enabled}
         authEnabled={auth.authEnabled}
         onToggleNotify={notify.toggle}
@@ -334,7 +322,7 @@ export default function App() {
             />
           </div>
 
-          {/* 右侧：常驻音乐播控 + 详情 + 5 Tab 主工作区 */}
+          {/* 右侧：常驻音乐播控 + 详情 + 4 Tab 主工作区 */}
           <div className="lg:col-span-2 flex flex-col gap-5">
             <MusicPlayerBar
               state={music.state}
@@ -408,24 +396,6 @@ export default function App() {
                   onRefreshLibrary={music.refreshLibrary}
                   onStateChange={music.applyState}
                   onPlaySfx={music.playSfx}
-                />
-              )}
-              {activeTab === "voicemeeter" && auth.user && (
-                <VoiceMeeterTab
-                  user={auth.user}
-                  musicState={music.state}
-                  channels={ts3.channels}
-                  voiceState={voice.state}
-                  voiceInputLevel={voice.inputLevel}
-                  voiceInputDeviceId={voice.inputDeviceId}
-                  voiceDevices={voice.inputDevices}
-                  webCodecsSupported={voice.webCodecsSupported}
-                  onRefreshVoiceDevices={voice.refreshDevices}
-                  onStartDirectMusic={({ deviceId, channelId }) =>
-                    voice.join({ channelId, deviceId, audioMode: "music" })
-                  }
-                  onStopDirectMusic={() => voice.setAudioMode("voice")}
-                  onToggleDirectMute={voice.toggleInputMute}
                 />
               )}
               {activeTab === "messages" && (

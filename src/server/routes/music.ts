@@ -18,7 +18,6 @@ import {
   saveUploadedAudio,
   updateLibraryItem,
 } from "../music/library.js";
-import { liveStreamManager } from "../music/live-stream.js";
 import {
   getBilibiliProxyTarget,
   getNormalizedStreamSource,
@@ -380,42 +379,6 @@ musicRoutes.get("/norm/:trackId", (c) => {
         resolve();
       });
       ffmpeg.on("error", () => resolve());
-    });
-  });
-});
-
-/** VoiceMeeter 实时推流 HTTP 消费端（TS3AudioBot 拉取 Ogg/Opus 实时流） */
-musicRoutes.get("/live/:token", (c) => {
-  const token = c.req.param("token");
-  const consumer = liveStreamManager.attachHttpConsumer(token);
-  if (!consumer) {
-    return c.json({ error: "实时推流会话不存在或已结束" }, 404);
-  }
-
-  c.header("Content-Type", "audio/ogg");
-  c.header("Cache-Control", "no-cache, no-store");
-  c.header("Transfer-Encoding", "chunked");
-
-  return stream(c, async (s) => {
-    s.onAbort(() => {
-      consumer.cleanup();
-    });
-
-    await new Promise<void>((resolve) => {
-      consumer.stream.on("data", (chunk: Buffer) => {
-        s.write(chunk).catch(() => {
-          consumer.cleanup();
-          resolve();
-        });
-      });
-      consumer.stream.on("end", () => {
-        consumer.cleanup();
-        resolve();
-      });
-      consumer.stream.on("error", () => {
-        consumer.cleanup();
-        resolve();
-      });
     });
   });
 });

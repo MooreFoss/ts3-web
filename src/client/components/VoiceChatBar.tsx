@@ -90,6 +90,7 @@ export default function VoiceChatBar({
     ...inputDevices.map((d, idx) => ({
       value: d.deviceId,
       label: d.label || `输入设备 ${idx + 1}`,
+      sublabel: /voicemeeter/i.test(d.label) ? "VoiceMeeter 虚拟总线" : undefined,
     })),
   ];
 
@@ -275,6 +276,12 @@ export default function VoiceChatBar({
                 style={{ width: `${Math.min(100, inputLevel)}%` }}
               />
             </div>
+
+            {voiceState.audioMode === "music" && (
+              <p className="text-[11px] text-purple-300/90 bg-purple-500/10 border border-purple-500/20 rounded-lg px-2.5 py-1">
+                音乐直通模式：48kHz 立体声 Opus Music，已关闭降噪与回声消除（适合 VoiceMeeter 放歌）
+              </p>
+            )}
 
             {voiceState.audioMode === "voice" && activationMode === "ptt" && (
               <button

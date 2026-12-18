@@ -4,7 +4,6 @@ import { ts3Manager } from "../ts3.js";
 import { audioEngine } from "./engine.js";
 import { getLibraryItem } from "./library.js";
 import { recordHistory } from "./history.js";
-import { liveStreamManager } from "./live-stream.js";
 import {
   buildNormalizedStreamUrl,
   getNormalizedStreamSource,
@@ -23,7 +22,6 @@ interface ResumeSnapshot {
  * 全局音乐状态机：
  * - 管理播放队列、循环模式、切歌与进度同步
  * - 支持音效板插播后自动断点续播原歌曲
- * - 支持 VoiceMeeter 推流与队列互斥衔接
  * - 支持召唤换频道 + WebBot 自动跟随 + 无人自动暂停 + 切歌动态改昵称/描述
  */
 class MusicManager {
@@ -48,7 +46,6 @@ class MusicManager {
   private sfxState: MusicState["sfx"] = { active: false };
   private sfxResumeSnapshot: ResumeSnapshot | null = null;
   private sfxFallbackTimer: NodeJS.Timeout | null = null;
-  private liveResumeSnapshot: ResumeSnapshot | null = null;
 
   private emptyChannelSince: number | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -89,7 +86,6 @@ class MusicManager {
       volume: this.volume,
       playMode: this.playMode,
       queue: this.queue,
-      liveStream: liveStreamManager.getState(),
       sfx: this.sfxState,
       loudnessNormalization: this.loudnessNormalization,
       updatedAt: Date.now(),
@@ -102,17 +98,6 @@ class MusicManager {
 
   /** 添加歌曲到队列（可选立即插播） */
   async enqueue(track: Track, playNow = false): Promise<MusicState> {
-    if (this.status === "live") {
-      // 实时推流期间允许先把歌排进队列，但不打断推流
-      if (playNow) {
-        this.queue.unshift(track);
-      } else {
-        this.queue.push(track);
-      }
-      this.broadcastState();
-      return this.getState();
-    }
-
     if (playNow) {
       await this.playTrackNow(track, 0);
     } else if (!this.currentTrack && this.status === "idle" && !this.sfxState.active) {
@@ -183,10 +168,6 @@ class MusicManager {
 
   /** 播放音效板条目：记录当前歌曲进度 -> 插播音效 -> 音效播完自动续播原歌 */
   async playSfx(itemId: string): Promise<MusicState> {
-    if (this.status === "live") {
-      throw new Error("当前正在进行 VoiceMeeter 实时推流，请先停止推流再播放音效");
-    }
-
     const item = await getLibraryItem(itemId);
     if (!item) {
       throw new Error("音效文件不存在");
@@ -263,9 +244,6 @@ class MusicManager {
   }
 
   async pause(): Promise<MusicState> {
-    if (this.status === "live") {
-      throw new Error("实时推流模式请使用静音或停止推流按钮");
-    }
     await audioEngine.pause();
     if (this.currentTrack) {
       this.status = "paused";
@@ -275,7 +253,6 @@ class MusicManager {
   }
 
   async resume(): Promise<MusicState> {
-    if (this.status === "live") return this.getState();
     if (this.status === "paused" && this.currentTrack) {
       await audioEngine.resume();
       this.status = "playing";
@@ -294,11 +271,7 @@ class MusicManager {
     this.clearSfxTimer();
     this.sfxState = { active: false };
     this.sfxResumeSnapshot = null;
-    this.liveResumeSnapshot = null;
 
-    if (this.status === "live") {
-      liveStreamManager.stopSession();
-    }
     await audioEngine.stop();
     this.currentTrack = null;
     this.status = "idle";
@@ -314,15 +287,12 @@ class MusicManager {
   }
 
   async skip(): Promise<MusicState> {
-    if (this.status === "live") {
-      throw new Error("实时推流中无法切歌，请先停止推流");
-    }
     await this.playNext(true);
     return this.getState();
   }
 
   async seek(seconds: number): Promise<MusicState> {
-    if (this.status === "live" || !this.currentTrack) return this.getState();
+    if (!this.currentTrack) return this.getState();
     const target = Math.max(0, Math.floor(seconds));
 
     if (this.currentNormalized) {
@@ -397,74 +367,6 @@ class MusicManager {
     ts3Manager.moveSelfToChannel(String(channelId)).catch(() => {});
     this.broadcastState();
     return this.getState();
-  }
-
-  /** VoiceMeeter 推流开始：保存当前队列断点并接管 Bot 音频通道 */
-  async enterLiveMode(streamUrl: string, deviceLabel: string, streamer: string): Promise<void> {
-    this.clearSfxTimer();
-    this.sfxState = { active: false };
-    this.sfxResumeSnapshot = null;
-
-    if (this.currentTrack && (this.status === "playing" || this.status === "paused")) {
-      this.liveResumeSnapshot = {
-        track: this.currentTrack,
-        position: Math.max(0, Math.floor(this.position)),
-        wasPlaying: this.status === "playing",
-      };
-    }
-
-    await audioEngine.play(streamUrl);
-    this.status = "live";
-    this.trackStartedAt = Date.now();
-    this.botConnected = true;
-    this.botError = undefined;
-
-    await audioEngine.setBotName(`🎙️ ${deviceLabel}`);
-    this.syncBotNickname(`🎙️ ${deviceLabel}`);
-    const desc = `🎙️ 实时推流中 | 设备: ${deviceLabel} | 推流人: ${streamer}`;
-    const descOk = await audioEngine.setBotDescription(desc);
-    if (!descOk) {
-      ts3Manager.setClientDescriptionByNickname(this.botNickname, desc).catch(() => {});
-    }
-    audioEngine.clearBotAvatar().catch(() => {});
-    this.broadcastState();
-  }
-
-  /** VoiceMeeter 推流结束：停止实时流，按需恢复之前的点歌队列 */
-  async exitLiveMode(resumeQueue = false): Promise<void> {
-    const snap = this.liveResumeSnapshot;
-    this.liveResumeSnapshot = null;
-
-    if (this.status !== "live") {
-      this.broadcastState();
-      return;
-    }
-
-    await audioEngine.stop().catch(() => {});
-    this.status = "idle";
-
-    if (resumeQueue && snap) {
-      try {
-        await this.playTrackNow(snap.track, snap.position, false);
-        return;
-      } catch {
-        // 恢复失败则回退到空闲状态
-      }
-    } else if (snap) {
-      // 保留原曲信息处于暂停状态，用户可点播放按钮一键继续
-      this.currentTrack = snap.track;
-      this.position = snap.position;
-      this.duration = snap.track.duration;
-      this.status = "paused";
-      this.broadcastState();
-      return;
-    }
-
-    this.currentTrack = null;
-    this.position = 0;
-    this.duration = 0;
-    this.resetBotPresence().catch(() => {});
-    this.broadcastState();
   }
 
   /** 按循环模式切下一首 */
@@ -599,13 +501,6 @@ class MusicManager {
     if (this.sfxState.active) {
       if (elapsedMs > 1200 && !song.playing && !song.paused) {
         await this.finishSfxAndResume();
-      }
-      return;
-    }
-
-    if (this.status === "live") {
-      if (prevConnected !== this.botConnected || prevChannel !== this.botChannelId) {
-        this.broadcastState();
       }
       return;
     }
