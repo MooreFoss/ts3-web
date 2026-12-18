@@ -19,6 +19,8 @@ config.json
 *.pem
 
 # 日志与缓存
+__pycache__/
+*.pyc
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
