@@ -11,8 +11,12 @@ const MAX_OPUS_FRAME_BYTES = 484;
 const SAMPLE_RATE = 48000;
 const FRAME_SAMPLES = 960; // 20ms @ 48kHz
 
-/** 内联 AudioWorklet 处理器：每 20ms (960 samples) 零拷贝输出平面 Float32 帧与 RMS 电平 */
-const WORKLET_CODE = `
+/**
+ * 上行采集 AudioWorklet：
+ * - 每 20ms (960 samples) 零拷贝输出平面 Float32 帧与 RMS 电平
+ * - 接入静音输出端以保证 Chrome/Edge 实时音频线程稳定调度不丢帧
+ */
+const CAPTURE_WORKLET_CODE = `
 class Ts3CaptureProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
@@ -25,7 +29,15 @@ class Ts3CaptureProcessor extends AudioWorkletProcessor {
     this.offset = 0;
   }
 
-  process(inputs) {
+  process(inputs, outputs) {
+    // 保持输出端静音（避免本机回声），同时维持音频渲染管线高优先级运行
+    const out = outputs[0];
+    if (out) {
+      for (let c = 0; c < out.length; c++) {
+        out[c].fill(0);
+      }
+    }
+
     const input = inputs[0];
     if (!input || input.length === 0 || !input[0]) return true;
     const ch0 = input[0];
@@ -66,14 +78,159 @@ class Ts3CaptureProcessor extends AudioWorkletProcessor {
 registerProcessor("ts3-capture-processor", Ts3CaptureProcessor);
 `;
 
+/**
+ * 下行播放 AudioWorklet（连续环形缓冲区）：
+ * - 彻底取代 20ms AudioBufferSourceNode 拼接，消除样本对齐误差造成的滋滋电流声与咔哒毛刺
+ * - 内置 60ms 抗公网抖动预缓冲、>200ms 自动追帧防延迟累积，以及起音/欠载柔和包络淡入淡出
+ */
+const PLAYBACK_WORKLET_CODE = `
+class Ts3PlaybackProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.channels = (options.processorOptions && options.processorOptions.channels) || 1;
+    this.capacity = 24000; // 500ms @ 48kHz
+    this.prebufferFrames = 2880; // 60ms (3 Opus frames) 抗抖动预缓冲
+    this.maxBufferFrames = 9600; // 200ms 延迟上限，超出时平滑丢弃旧样本
+    this.rings = [];
+    for (let c = 0; c < this.channels; c++) {
+      this.rings.push(new Float32Array(this.capacity));
+    }
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.available = 0;
+    this.buffering = true;
+    this.fadeInRemaining = 0;
+    this.fadeSamples = 128; // ~2.6ms 柔和包络消除跳变爆音
+    this.lastOut = new Float32Array(this.channels);
+
+    this.port.onmessage = (evt) => {
+      const msg = evt.data;
+      if (!msg) return;
+      if (msg.type === "reset") {
+        this.readIdx = 0;
+        this.writeIdx = 0;
+        this.available = 0;
+        this.buffering = true;
+        this.fadeInRemaining = 0;
+        this.lastOut.fill(0);
+        return;
+      }
+      if (msg.type === "pcm" && msg.planes && msg.frames > 0) {
+        this.pushFrames(msg.planes, msg.frames);
+      }
+    };
+  }
+
+  pushFrames(planes, frames) {
+    // 缓冲积压超过上限时快进至预缓冲水位，避免延迟不断累积
+    if (this.available + frames > this.maxBufferFrames) {
+      const drop = this.available + frames - this.prebufferFrames;
+      if (drop > 0) {
+        const actualDrop = Math.min(drop, this.available);
+        this.readIdx = (this.readIdx + actualDrop) % this.capacity;
+        this.available -= actualDrop;
+      }
+    }
+
+    const toWrite = Math.min(frames, this.capacity - this.available);
+    const firstPart = Math.min(toWrite, this.capacity - this.writeIdx);
+    const secondPart = toWrite - firstPart;
+
+    for (let c = 0; c < this.channels; c++) {
+      const src = planes[c] || planes[0];
+      const ring = this.rings[c];
+      ring.set(src.subarray(0, firstPart), this.writeIdx);
+      if (secondPart > 0) {
+        ring.set(src.subarray(firstPart, firstPart + secondPart), 0);
+      }
+    }
+
+    this.writeIdx = (this.writeIdx + toWrite) % this.capacity;
+    this.available += toWrite;
+
+    if (this.buffering && this.available >= this.prebufferFrames) {
+      this.buffering = false;
+      this.fadeInRemaining = this.fadeSamples;
+    }
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const blockLen = out[0].length;
+
+    if (this.buffering) {
+      for (let c = 0; c < out.length; c++) {
+        out[c].fill(0);
+      }
+      return true;
+    }
+
+    if (this.available < blockLen) {
+      // 发生短时欠载：输出剩余样本并柔和淡出至 0，切回预缓冲态避免硬截断毛刺
+      const avail = this.available;
+      for (let i = 0; i < blockLen; i++) {
+        if (i < avail) {
+          const fade = avail > 1 ? 1 - i / avail : 0;
+          const idx = (this.readIdx + i) % this.capacity;
+          for (let c = 0; c < out.length; c++) {
+            const ring = this.rings[c] || this.rings[0];
+            const val = ring[idx] * fade;
+            out[c][i] = val;
+            if (c < this.channels) this.lastOut[c] = val;
+          }
+        } else {
+          for (let c = 0; c < out.length; c++) {
+            out[c][i] = 0;
+          }
+        }
+      }
+      this.readIdx = (this.readIdx + avail) % this.capacity;
+      this.available = 0;
+      this.buffering = true;
+      return true;
+    }
+
+    for (let i = 0; i < blockLen; i++) {
+      let gain = 1;
+      if (this.fadeInRemaining > 0) {
+        gain = (this.fadeSamples - this.fadeInRemaining + 1) / this.fadeSamples;
+        this.fadeInRemaining--;
+      }
+      const idx = (this.readIdx + i) % this.capacity;
+      for (let c = 0; c < out.length; c++) {
+        const ring = this.rings[c] || this.rings[0];
+        const val = ring[idx] * gain;
+        out[c][i] = val;
+        if (c < this.channels) this.lastOut[c] = val;
+      }
+    }
+
+    this.readIdx = (this.readIdx + blockLen) % this.capacity;
+    this.available -= blockLen;
+    return true;
+  }
+}
+registerProcessor("ts3-playback-processor", Ts3PlaybackProcessor);
+`;
+
+interface PendingPacket {
+  seq: number;
+  payload: Uint8Array;
+}
+
 interface SpeakerStream {
   clid: string;
   codec: number;
   channels: number;
   decoder: AudioDecoder;
+  workletNode: AudioWorkletNode;
   gainNode: GainNode;
-  nextPlayTime: number;
   timestampUs: number;
+  expectedSeq: number | null;
+  pending: Map<number, PendingPacket>;
+  reorderTimer: ReturnType<typeof setTimeout> | null;
+  lastPacketAt: number;
   speakingTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -94,16 +251,23 @@ export function isWebCodecsOpusSupported(): boolean {
   );
 }
 
+/** 计算 16 位循环序号的有符号差值 (a - b) */
+function seqDiff(a: number, b: number): number {
+  return ((a - b) << 16) >> 16;
+}
+
 /**
  * 浏览器端零转码低延迟双向 Opus 语音引擎：
- * - 上行：AudioWorklet (20ms 帧) -> WebCodecs AudioEncoder (OpusVoice/OpusMusic) -> WS 二进制直推
- * - 下行：WS 二进制 Opus 帧 -> 按发言人独立 AudioDecoder + GainNode 抖动平滑播放
+ * - 上行：AudioWorklet (20ms 帧 + 平滑起音包络) -> WebCodecs AudioEncoder -> WS 二进制直推
+ * - 下行：seq 乱序重排 -> WebCodecs AudioDecoder -> AudioWorklet 连续环形缓冲区 + GainNode 播放
  */
 export class BrowserVoiceEngine {
   private callbacks: VoiceEngineCallbacks;
 
   // 播放端状态
   private playCtx: AudioContext | null = null;
+  private playWorkletReady = false;
+  private playWorkletUrl: string | null = null;
   private masterGain: GainNode | null = null;
   private speakers = new Map<string, SpeakerStream>();
   private speakerVolumes = new Map<string, number>();
@@ -114,14 +278,15 @@ export class BrowserVoiceEngine {
   // 采集端状态
   private captureCtx: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
-  private workletNode: AudioWorkletNode | null = null;
-  private workletUrl: string | null = null;
+  private captureWorklet: AudioWorkletNode | null = null;
+  private captureSilentGain: GainNode | null = null;
+  private captureWorkletUrl: string | null = null;
   private encoder: AudioEncoder | null = null;
   private encoderChannels = 1;
   private encoderCodecByte = CODEC_OPUS_VOICE;
   private encoderTimestampUs = 0;
 
-  // 发射门控（静音 / VOX / PTT / 自由麦）
+  // 发射门控与 UI 节流（避免每 20ms 触发一次 React 重渲染阻塞音频主线程）
   private inputMuted = false;
   private audioMode: VoiceAudioMode = "voice";
   private activationMode: VoiceActivationMode = "vox";
@@ -129,12 +294,15 @@ export class BrowserVoiceEngine {
   private pttPressed = false;
   private voxHoldUntil = 0;
   private wasTransmitting = false;
+  private lastLevelEmitAt = 0;
+  private lastEmittedLevel = -1;
+  private lastEmittedTransmitting = false;
 
   constructor(callbacks: VoiceEngineCallbacks) {
     this.callbacks = callbacks;
   }
 
-  /** 初始化播放上下文（必须在用户手势触发的 join 流程中调用，以绕过浏览器自动播放限制） */
+  /** 初始化播放上下文并预加载环形缓冲 AudioWorklet */
   async initPlayback(outputDeviceId?: string): Promise<void> {
     if (!this.playCtx) {
       this.playCtx = new AudioContext({
@@ -144,6 +312,11 @@ export class BrowserVoiceEngine {
       this.masterGain = this.playCtx.createGain();
       this.masterGain.gain.value = this.outputMuted ? 0 : 1;
       this.masterGain.connect(this.playCtx.destination);
+
+      const blob = new Blob([PLAYBACK_WORKLET_CODE], { type: "application/javascript" });
+      this.playWorkletUrl = URL.createObjectURL(blob);
+      await this.playCtx.audioWorklet.addModule(this.playWorkletUrl);
+      this.playWorkletReady = true;
     }
     if (this.playCtx.state === "suspended") {
       await this.playCtx.resume().catch(() => {});
@@ -188,23 +361,23 @@ export class BrowserVoiceEngine {
     this.mediaStream = stream;
     const deviceLabel = stream.getAudioTracks()[0]?.label || "默认麦克风";
 
-    // 配置 WebCodecs Opus 编码器（20ms 帧、严格控制帧长 <= 484 字节）
+    // 配置 WebCodecs Opus 编码器（采用自然 VBR 减少人声瞬态毛刺，同时确保单帧 <= 484 字节）
     const primaryConfig: AudioEncoderConfig = {
       codec: "opus",
       sampleRate: SAMPLE_RATE,
       numberOfChannels: channels,
-      bitrate: isMusic ? 128000 : 48000,
-      bitrateMode: "constant",
+      bitrate: isMusic ? 112000 : 64000,
+      bitrateMode: "variable",
       opus: {
         frameDuration: 20000,
-        complexity: isMusic ? 7 : 5,
+        complexity: isMusic ? 8 : 6,
       },
     };
     const fallbackConfig: AudioEncoderConfig = {
       codec: "opus",
       sampleRate: SAMPLE_RATE,
       numberOfChannels: channels,
-      bitrate: isMusic ? 128000 : 48000,
+      bitrate: isMusic ? 112000 : 64000,
     };
 
     let selectedConfig = fallbackConfig;
@@ -237,7 +410,7 @@ export class BrowserVoiceEngine {
     encoder.configure(selectedConfig);
     this.encoder = encoder;
 
-    // 启动 48kHz AudioWorklet 采集管线
+    // 启动 48kHz AudioWorklet 采集管线，并通过静音 GainNode 连到 destination 保持实时线程高优先级
     const captureCtx = new AudioContext({
       sampleRate: SAMPLE_RATE,
       latencyHint: "interactive",
@@ -247,29 +420,47 @@ export class BrowserVoiceEngine {
       await captureCtx.resume().catch(() => {});
     }
 
-    const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
-    this.workletUrl = URL.createObjectURL(blob);
-    await captureCtx.audioWorklet.addModule(this.workletUrl);
+    const blob = new Blob([CAPTURE_WORKLET_CODE], { type: "application/javascript" });
+    this.captureWorkletUrl = URL.createObjectURL(blob);
+    await captureCtx.audioWorklet.addModule(this.captureWorkletUrl);
 
     const source = captureCtx.createMediaStreamSource(stream);
     const worklet = new AudioWorkletNode(captureCtx, "ts3-capture-processor", {
       numberOfInputs: 1,
-      numberOfOutputs: 0,
+      numberOfOutputs: 1,
       channelCount: channels,
       channelCountMode: "explicit",
+      outputChannelCount: [channels],
       processorOptions: { channels },
     });
-    this.workletNode = worklet;
+    const silentGain = captureCtx.createGain();
+    silentGain.gain.value = 0;
+
+    this.captureWorklet = worklet;
+    this.captureSilentGain = silentGain;
 
     worklet.port.onmessage = (
       evt: MessageEvent<{ planar: Float32Array<ArrayBuffer>; level: number }>
     ) => {
       const { planar, level } = evt.data;
       const shouldSend = this.evaluateTransmitGate(level);
-      this.callbacks.onInputLevel(this.inputMuted ? 0 : level, shouldSend);
+      this.emitLevelThrottled(this.inputMuted ? 0 : level, shouldSend);
 
       if (shouldSend) {
+        const isStartOfSpeech = !this.wasTransmitting;
         this.wasTransmitting = true;
+
+        // 起音帧做 4ms (192 samples) 线性淡入，避免 VOX/PTT 开启瞬间产生阶跃爆音
+        if (isStartOfSpeech) {
+          const ramp = Math.min(192, FRAME_SAMPLES);
+          for (let c = 0; c < this.encoderChannels; c++) {
+            const base = c * FRAME_SAMPLES;
+            for (let i = 0; i < ramp; i++) {
+              planar[base + i] *= i / ramp;
+            }
+          }
+        }
+
         if (this.encoder && this.encoder.state === "configured") {
           try {
             const audioData = new AudioData({
@@ -294,23 +485,39 @@ export class BrowserVoiceEngine {
     };
 
     source.connect(worklet);
+    worklet.connect(silentGain);
+    silentGain.connect(captureCtx.destination);
     return { deviceLabel };
+  }
+
+  /** 将 UI 电平更新节流至 ~12fps，防止 50Hz React 重渲染阻塞主线程音频编解码 */
+  private emitLevelThrottled(level: number, transmitting: boolean) {
+    const now = performance.now();
+    const stateChanged = transmitting !== this.lastEmittedTransmitting;
+    const levelChanged = Math.abs(level - this.lastEmittedLevel) >= 2;
+    if (!stateChanged && (!levelChanged || now - this.lastLevelEmitAt < 85)) {
+      return;
+    }
+    this.lastLevelEmitAt = now;
+    this.lastEmittedLevel = level;
+    this.lastEmittedTransmitting = transmitting;
+    this.callbacks.onInputLevel(level, transmitting);
   }
 
   /** 判断当前 20ms 帧是否应当发射至 TS3 频道 */
   private evaluateTransmitGate(level: number): boolean {
     if (this.inputMuted) return false;
-    // VoiceMeeter 音乐直通模式或自由麦模式：只要未闭麦就持续直推，防止音乐弱音段落被掐断
+    // 音乐直通模式或自由麦模式：只要未闭麦就持续直推，防止弱音段落被掐断
     if (this.audioMode === "music" || this.activationMode === "always") {
       return true;
     }
     if (this.activationMode === "ptt") {
       return this.pttPressed;
     }
-    // 语音激活 (VOX)：带 280ms 尾音保持，避免词尾被截断
+    // 语音激活 (VOX)：带 320ms 尾音保持，避免词尾被截断
     const now = performance.now();
     if (level >= this.voxThreshold) {
-      this.voxHoldUntil = now + 280;
+      this.voxHoldUntil = now + 320;
       return true;
     }
     return now < this.voxHoldUntil;
@@ -326,18 +533,26 @@ export class BrowserVoiceEngine {
       this.wasTransmitting = false;
       this.sendEndOfSpeech();
     }
-    if (this.workletNode) {
-      this.workletNode.port.onmessage = null;
+    if (this.captureWorklet) {
+      this.captureWorklet.port.onmessage = null;
       try {
-        this.workletNode.disconnect();
+        this.captureWorklet.disconnect();
       } catch {
         // ignore
       }
-      this.workletNode = null;
+      this.captureWorklet = null;
     }
-    if (this.workletUrl) {
-      URL.revokeObjectURL(this.workletUrl);
-      this.workletUrl = null;
+    if (this.captureSilentGain) {
+      try {
+        this.captureSilentGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.captureSilentGain = null;
+    }
+    if (this.captureWorkletUrl) {
+      URL.revokeObjectURL(this.captureWorkletUrl);
+      this.captureWorkletUrl = null;
     }
     if (this.encoder) {
       try {
@@ -355,21 +570,29 @@ export class BrowserVoiceEngine {
       this.captureCtx.close().catch(() => {});
       this.captureCtx = null;
     }
+    this.lastEmittedLevel = 0;
+    this.lastEmittedTransmitting = false;
     this.callbacks.onInputLevel(0, false);
   }
 
-  /** 处理后端转发的下行二进制 Opus 语音帧 */
+  /** 处理后端转发的下行二进制 Opus 语音帧（带 16 位 seq 乱序重排） */
   handleDownlinkBinary(raw: Uint8Array): void {
     if (raw.byteLength < 7 || raw[0] !== FRAME_DOWNLINK_OPUS) return;
-    if (!this.playCtx || !this.masterGain || this.outputMuted) return;
+    if (!this.playCtx || !this.playWorkletReady || !this.masterGain || this.outputMuted) return;
 
     const clidNum = (raw[1] << 8) | raw[2];
+    const seq = (raw[3] << 8) | raw[4];
     const clid = String(clidNum);
     const codec = raw[5];
     const flags = raw[6];
     const isEnd = (flags & 2) !== 0 || raw.byteLength === 7;
 
     if (isEnd) {
+      const existing = this.speakers.get(clid);
+      if (existing) {
+        this.flushPendingOrdered(existing);
+        existing.expectedSeq = null;
+      }
       this.clearSpeakerSpeaking(clid);
       return;
     }
@@ -378,12 +601,84 @@ export class BrowserVoiceEngine {
       return;
     }
 
-    const opusPayload = raw.subarray(7);
+    const opusPayload = raw.slice(7);
     const speaker = this.getOrCreateSpeaker(clid, codec);
     if (!speaker || speaker.decoder.state !== "configured") return;
 
     this.markSpeakerSpeaking(clid, speaker);
 
+    const now = performance.now();
+    // 新一轮发言或间隔 >250ms，重置序号锚点
+    if (speaker.expectedSeq === null || now - speaker.lastPacketAt > 250) {
+      this.clearReorderTimer(speaker);
+      speaker.pending.clear();
+      speaker.expectedSeq = seq;
+    }
+    speaker.lastPacketAt = now;
+
+    const diff = seqDiff(seq, speaker.expectedSeq);
+    if (diff < 0) {
+      // 过时的乱序迟到包直接丢弃，防止破坏 Opus 解码器内部预测状态产生爆音
+      return;
+    }
+
+    if (diff === 0) {
+      this.decodePacket(speaker, opusPayload);
+      speaker.expectedSeq = (seq + 1) & 0xffff;
+      this.drainContiguousPending(speaker);
+    } else if (diff <= 6) {
+      // 轻微乱序或丢包：暂存并等待最多 35ms，若仍未到达则跳过缺口按序解码
+      speaker.pending.set(seq, { seq, payload: opusPayload });
+      if (!speaker.reorderTimer) {
+        speaker.reorderTimer = setTimeout(() => {
+          speaker.reorderTimer = null;
+          this.flushPendingOrdered(speaker);
+        }, 35);
+      }
+    } else {
+      // 序号跳跃过大，直接重锚并解码
+      this.clearReorderTimer(speaker);
+      speaker.pending.clear();
+      this.decodePacket(speaker, opusPayload);
+      speaker.expectedSeq = (seq + 1) & 0xffff;
+    }
+  }
+
+  private clearReorderTimer(speaker: SpeakerStream) {
+    if (speaker.reorderTimer) {
+      clearTimeout(speaker.reorderTimer);
+      speaker.reorderTimer = null;
+    }
+  }
+
+  private drainContiguousPending(speaker: SpeakerStream) {
+    while (speaker.expectedSeq !== null && speaker.pending.has(speaker.expectedSeq)) {
+      const next = speaker.pending.get(speaker.expectedSeq)!;
+      speaker.pending.delete(speaker.expectedSeq);
+      this.decodePacket(speaker, next.payload);
+      speaker.expectedSeq = (speaker.expectedSeq + 1) & 0xffff;
+    }
+    if (speaker.pending.size === 0) {
+      this.clearReorderTimer(speaker);
+    }
+  }
+
+  private flushPendingOrdered(speaker: SpeakerStream) {
+    this.clearReorderTimer(speaker);
+    if (speaker.pending.size === 0 || speaker.expectedSeq === null) return;
+    const base = speaker.expectedSeq;
+    const ordered = [...speaker.pending.values()].sort(
+      (a, b) => seqDiff(a.seq, base) - seqDiff(b.seq, base)
+    );
+    speaker.pending.clear();
+    for (const pkt of ordered) {
+      this.decodePacket(speaker, pkt.payload);
+      speaker.expectedSeq = (pkt.seq + 1) & 0xffff;
+    }
+  }
+
+  private decodePacket(speaker: SpeakerStream, opusPayload: Uint8Array) {
+    if (speaker.decoder.state !== "configured") return;
     try {
       const chunk = new EncodedAudioChunk({
         type: "key",
@@ -393,12 +688,14 @@ export class BrowserVoiceEngine {
       speaker.timestampUs += 20000;
       speaker.decoder.decode(chunk);
     } catch {
-      // 偶发乱序或损坏帧跳过即可
+      // 偶发损坏帧跳过即可
     }
   }
 
   private getOrCreateSpeaker(clid: string, codec: number): SpeakerStream | null {
-    if (!this.playCtx || !this.masterGain || !isWebCodecsOpusSupported()) return null;
+    if (!this.playCtx || !this.playWorkletReady || !this.masterGain || !isWebCodecsOpusSupported()) {
+      return null;
+    }
 
     const channels = codec === CODEC_OPUS_MUSIC ? 2 : 1;
     const existing = this.speakers.get(clid);
@@ -409,8 +706,16 @@ export class BrowserVoiceEngine {
       this.destroySpeaker(clid);
     }
 
+    const workletNode = new AudioWorkletNode(this.playCtx, "ts3-playback-processor", {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [channels],
+      processorOptions: { channels },
+    });
+
     const gainNode = this.playCtx.createGain();
     gainNode.gain.value = this.speakerVolumes.get(clid) ?? 1.0;
+    workletNode.connect(gainNode);
     gainNode.connect(this.masterGain);
 
     const stream: SpeakerStream = {
@@ -418,16 +723,20 @@ export class BrowserVoiceEngine {
       codec,
       channels,
       decoder: null as unknown as AudioDecoder,
+      workletNode,
       gainNode,
-      nextPlayTime: 0,
       timestampUs: 0,
+      expectedSeq: null,
+      pending: new Map(),
+      reorderTimer: null,
+      lastPacketAt: 0,
       speakingTimer: null,
     };
 
     const decoder = new AudioDecoder({
       output: (audioData) => {
         try {
-          this.scheduleDecodedAudio(stream, audioData);
+          this.pushDecodedToRing(stream, audioData);
         } finally {
           audioData.close();
         }
@@ -448,8 +757,8 @@ export class BrowserVoiceEngine {
     return stream;
   }
 
-  /** 将解码后的 PCM 帧按 40ms 抖动提前量平滑排程到 WebAudio 播放 */
-  private scheduleDecodedAudio(speaker: SpeakerStream, audioData: AudioData): void {
+  /** 将解码后的 PCM 零拷贝送入该发言人独立的 AudioWorklet 环形缓冲区 */
+  private pushDecodedToRing(speaker: SpeakerStream, audioData: AudioData): void {
     const ctx = this.playCtx;
     if (!ctx || this.outputMuted) return;
     if (ctx.state === "suspended") {
@@ -458,36 +767,40 @@ export class BrowserVoiceEngine {
 
     const numFrames = audioData.numberOfFrames;
     const numChannels = audioData.numberOfChannels;
-    const buffer = ctx.createBuffer(numChannels, numFrames, audioData.sampleRate);
+    if (numFrames <= 0 || numChannels <= 0) return;
 
-    const isPlanar = audioData.format?.endsWith("-planar");
-    if (isPlanar) {
-      for (let ch = 0; ch < numChannels; ch++) {
-        const dest = buffer.getChannelData(ch);
-        audioData.copyTo(dest, { planeIndex: ch, format: "f32-planar" });
-      }
-    } else {
-      const interleaved = new Float32Array(numFrames * numChannels);
-      audioData.copyTo(interleaved, { planeIndex: 0, format: "f32" });
-      for (let ch = 0; ch < numChannels; ch++) {
-        const dest = buffer.getChannelData(ch);
-        for (let i = 0; i < numFrames; i++) {
-          dest[i] = interleaved[i * numChannels + ch];
+    const planes: Float32Array[] = [];
+    const transfers: ArrayBuffer[] = [];
+
+    try {
+      const isPlanar = audioData.format?.endsWith("-planar");
+      if (isPlanar) {
+        for (let ch = 0; ch < numChannels; ch++) {
+          const plane = new Float32Array(numFrames);
+          audioData.copyTo(plane, { planeIndex: ch, format: "f32-planar" });
+          planes.push(plane);
+          transfers.push(plane.buffer);
+        }
+      } else {
+        const interleaved = new Float32Array(numFrames * numChannels);
+        audioData.copyTo(interleaved, { planeIndex: 0, format: "f32" });
+        for (let ch = 0; ch < numChannels; ch++) {
+          const plane = new Float32Array(numFrames);
+          for (let i = 0; i < numFrames; i++) {
+            plane[i] = interleaved[i * numChannels + ch];
+          }
+          planes.push(plane);
+          transfers.push(plane.buffer);
         }
       }
-    }
 
-    const now = ctx.currentTime;
-    // 欠载（新发言起音）或漂移过大（>220ms）时重新锚定至 40ms 低延迟缓冲，防止延迟累积
-    if (speaker.nextPlayTime < now || speaker.nextPlayTime - now > 0.22) {
-      speaker.nextPlayTime = now + 0.04;
+      speaker.workletNode.port.postMessage(
+        { type: "pcm", planes, frames: numFrames },
+        transfers
+      );
+    } catch {
+      // 忽略偶发格式拷贝异常
     }
-
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(speaker.gainNode);
-    src.start(speaker.nextPlayTime);
-    speaker.nextPlayTime += buffer.duration;
   }
 
   private markSpeakerSpeaking(clid: string, speaker: SpeakerStream) {
@@ -515,9 +828,16 @@ export class BrowserVoiceEngine {
   private destroySpeaker(clid: string) {
     const speaker = this.speakers.get(clid);
     if (!speaker) return;
+    this.clearReorderTimer(speaker);
+    speaker.pending.clear();
     if (speaker.speakingTimer) clearTimeout(speaker.speakingTimer);
     try {
       if (speaker.decoder.state !== "closed") speaker.decoder.close();
+    } catch {
+      // ignore
+    }
+    try {
+      speaker.workletNode.disconnect();
     } catch {
       // ignore
     }
@@ -537,6 +857,8 @@ export class BrowserVoiceEngine {
     if (muted && this.wasTransmitting) {
       this.wasTransmitting = false;
       this.sendEndOfSpeech();
+      this.lastEmittedLevel = 0;
+      this.lastEmittedTransmitting = false;
       this.callbacks.onInputLevel(0, false);
     }
   }
@@ -545,6 +867,11 @@ export class BrowserVoiceEngine {
     this.outputMuted = muted;
     if (this.masterGain) {
       this.masterGain.gain.value = muted ? 0 : 1;
+    }
+    if (muted) {
+      for (const speaker of this.speakers.values()) {
+        speaker.workletNode.port.postMessage({ type: "reset" });
+      }
     }
   }
 
@@ -596,6 +923,11 @@ export class BrowserVoiceEngine {
     }
     this.speakingClids.clear();
     this.callbacks.onSpeakingChange(new Set());
+    if (this.playWorkletUrl) {
+      URL.revokeObjectURL(this.playWorkletUrl);
+      this.playWorkletUrl = null;
+    }
+    this.playWorkletReady = false;
     if (this.masterGain) {
       try {
         this.masterGain.disconnect();
