@@ -457,7 +457,8 @@ export default function MusicQueueTab({
                     </div>
                     <p className="text-xs text-slate-400 truncate">
                       {item.artist}
-                      {item.duration > 0 ? ` · ${formatTrackTime(item.duration)}` : ""} ·{" "}
+                      {item.duration > 0 ? ` · ${formatTrackTime(item.duration)}` : ""}
+                      {item.requestedBy ? ` · 点歌: ${item.requestedBy}` : ""} ·{" "}
                       {formatPlayedAt(item.playedAt)}
                     </p>
                   </div>
