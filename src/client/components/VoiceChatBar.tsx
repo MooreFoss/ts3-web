@@ -33,6 +33,7 @@ interface VoiceChatBarProps {
   outputDeviceId: string;
   activationMode: VoiceActivationMode;
   voxThreshold: number;
+  browserProcessing: boolean;
   pttActive: boolean;
   inputLevel: number;
   selfTransmitting: boolean;
@@ -46,6 +47,7 @@ interface VoiceChatBarProps {
   onSetOutputDevice: (id: string) => void;
   onSetActivationMode: (mode: VoiceActivationMode) => void;
   onSetVoxThreshold: (val: number) => void;
+  onSetBrowserProcessing: (enabled: boolean) => void;
   onSetPttActive: (pressed: boolean) => void;
   onRefreshDevices: () => void;
 }
@@ -61,6 +63,7 @@ export default function VoiceChatBar({
   outputDeviceId,
   activationMode,
   voxThreshold,
+  browserProcessing,
   pttActive,
   inputLevel,
   selfTransmitting,
@@ -74,6 +77,7 @@ export default function VoiceChatBar({
   onSetOutputDevice,
   onSetActivationMode,
   onSetVoxThreshold,
+  onSetBrowserProcessing,
   onSetPttActive,
   onRefreshDevices,
 }: VoiceChatBarProps) {
@@ -380,6 +384,21 @@ export default function VoiceChatBar({
               />
             </div>
           )}
+
+          <label className="flex items-start gap-2 pt-1 text-[11px] text-slate-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={browserProcessing}
+              onChange={(e) => onSetBrowserProcessing(e.target.checked)}
+              className="mt-0.5 rounded border-white/20 bg-white/10 accent-emerald-500"
+            />
+            <span>
+              开启浏览器降噪与回声消除
+              <span className="block text-[10px] text-slate-500">
+                使用 VoiceMeeter / 独立声卡或感觉人声发闷带毛刺时建议关闭
+              </span>
+            </span>
+          </label>
         </div>
       )}
     </div>

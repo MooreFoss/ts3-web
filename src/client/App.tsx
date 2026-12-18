@@ -282,6 +282,7 @@ export default function App() {
                 outputDeviceId={voice.outputDeviceId}
                 activationMode={voice.activationMode}
                 voxThreshold={voice.voxThreshold}
+                browserProcessing={voice.browserProcessing}
                 pttActive={voice.pttActive}
                 inputLevel={voice.inputLevel}
                 selfTransmitting={voice.selfTransmitting}
@@ -295,6 +296,7 @@ export default function App() {
                 onSetOutputDevice={voice.setOutputDevice}
                 onSetActivationMode={voice.setActivationMode}
                 onSetVoxThreshold={voice.setVoxThreshold}
+                onSetBrowserProcessing={voice.setBrowserProcessing}
                 onSetPttActive={voice.setPttActive}
                 onRefreshDevices={() => voice.refreshDevices(true)}
               />

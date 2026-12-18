@@ -27,6 +27,122 @@ const FRAME_UPLINK_END = 0x02;
 /** 二进制下行帧类型：服务端 -> 浏览器 */
 const FRAME_DOWNLINK_OPUS = 0x11;
 
+interface PacedVoiceFrame {
+  data: Uint8Array;
+  codec: Codec;
+  isEnd: boolean;
+}
+
+/**
+ * 20ms 稳态上行语音发包节拍器：
+ * 公网 HTTPS/TCP + Nginx 反代会将 20ms WebSocket 语音帧聚合成突发（0ms 连发 + 40~60ms 空窗），
+ * 直接透传到 TS3 UDP 会让接收端抖动缓冲频繁欠载产生毛刺。
+ * 节拍器先吸收 1 帧轻微抖动，再以精准 20ms 节拍匀速发往 TS3，大幅改善听感平滑度。
+ */
+class VoiceUplinkPacer {
+  private queue: PacedVoiceFrame[] = [];
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private nextEmitAt = 0;
+  private active = false;
+  private closed = false;
+
+  private readonly frameMs = 20;
+  private readonly prebufferFrames = 2; // 40ms 轻量抗 TCP 抖动吸收
+  private readonly maxQueueFrames = 8; // 上限 160ms，超限时丢最旧帧防止延迟累积
+
+  constructor(private readonly onEmit: (frame: PacedVoiceFrame) => void) {}
+
+  push(data: Uint8Array, codec: Codec, isEnd = false) {
+    if (this.closed) return;
+
+    if (!isEnd) {
+      while (this.queue.length >= this.maxQueueFrames) {
+        this.queue.shift();
+      }
+    }
+
+    this.queue.push({ data, codec, isEnd });
+
+    // 新一轮发言先攒足 prebufferFrames（或已收到结束帧）再匀速启动
+    if (!this.active) {
+      if (this.queue.length >= this.prebufferFrames || isEnd) {
+        this.active = true;
+        this.nextEmitAt = performance.now();
+        this.schedule(0);
+      }
+      return;
+    }
+
+    if (!this.timer) {
+      const now = performance.now();
+      const delay = Math.max(0, this.nextEmitAt - now);
+      this.schedule(delay);
+    }
+  }
+
+  private schedule(delayMs: number) {
+    if (this.timer || this.closed) return;
+    this.timer = setTimeout(() => this.tick(), Math.max(0, delayMs));
+    this.timer.unref?.();
+  }
+
+  private tick() {
+    this.timer = null;
+    if (this.closed) return;
+
+    const frame = this.queue.shift();
+    if (!frame) {
+      this.active = false;
+      return;
+    }
+
+    try {
+      this.onEmit(frame);
+    } catch {
+      // 忽略单帧发送异常
+    }
+
+    if (frame.isEnd) {
+      // 句子结束，重置节拍状态等待下一句
+      this.active = false;
+      if (this.queue.length >= this.prebufferFrames) {
+        this.active = true;
+        this.nextEmitAt = performance.now() + this.frameMs;
+        this.schedule(this.frameMs);
+      }
+      return;
+    }
+
+    const now = performance.now();
+    this.nextEmitAt += this.frameMs;
+    // 若事件循环偶发卡顿超过 40ms，重锚时间避免连续突发射出
+    if (now - this.nextEmitAt > 40) {
+      this.nextEmitAt = now;
+    }
+
+    if (this.queue.length > 0) {
+      this.schedule(Math.max(0, this.nextEmitAt - now));
+    } else {
+      // 队列暂时耗尽：保持短时活跃等待下一帧（若长时间无新帧由下一帧重新起拍）
+      this.active = false;
+    }
+  }
+
+  clear() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.queue.length = 0;
+    this.active = false;
+  }
+
+  close() {
+    this.closed = true;
+    this.clear();
+  }
+}
+
 export interface ActiveVoiceSession {
   userId: string;
   username: string;
@@ -34,6 +150,7 @@ export interface ActiveVoiceSession {
   uid: string;
   ws: WSContext;
   client: Client;
+  pacer: VoiceUplinkPacer;
   inputMuted: boolean;
   outputMuted: boolean;
   channelId: string;
@@ -134,12 +251,23 @@ class VoiceSessionManager {
       uid: String(client.uid),
       ws,
       client,
+      pacer: null as unknown as VoiceUplinkPacer,
       inputMuted,
       outputMuted,
       channelId: String(client.channelID),
       clid: String(client.clientID),
       closed: false,
     };
+
+    session.pacer = new VoiceUplinkPacer((frame) => {
+      if (session.closed) return;
+      if (frame.isEnd) {
+        session.client.sendVoice(new Uint8Array(0), frame.codec);
+        return;
+      }
+      if (session.inputMuted) return;
+      session.client.sendVoice(frame.data, frame.codec);
+    });
 
     this.sessions.set(user.id, session);
     this.bindClientEvents(session);
@@ -252,6 +380,7 @@ class VoiceSessionManager {
     client.on("disconnected", (ev) => {
       if (session.closed) return;
       session.closed = true;
+      session.pacer.close();
       if (this.sessions.get(session.userId) === session) {
         this.sessions.delete(session.userId);
       }
@@ -262,7 +391,7 @@ class VoiceSessionManager {
     });
   }
 
-  /** 处理浏览器推送来的二进制 Opus 语音帧（零转码直发 TS3 UDP） */
+  /** 处理浏览器推送来的二进制 Opus 语音帧（经 20ms 节拍器稳态发往 TS3 UDP） */
   handleUplinkBinary(userId: string, ws: WSContext, raw: Uint8Array) {
     const session = this.sessions.get(userId);
     if (!session || session.closed || session.ws !== ws) return;
@@ -273,23 +402,19 @@ class VoiceSessionManager {
     const codec: Codec =
       codecByte === Codec.OpusMusic ? Codec.OpusMusic : Codec.OpusVoice;
 
-    try {
-      if (frameType === FRAME_UPLINK_END) {
-        // 空帧通知服务器结束当前发言，立刻熄灭说话指示灯
-        session.client.sendVoice(new Uint8Array(0), codec);
+    if (frameType === FRAME_UPLINK_END) {
+      session.pacer.push(new Uint8Array(0), codec, true);
+      return;
+    }
+
+    if (frameType === FRAME_UPLINK_OPUS) {
+      if (session.inputMuted) return;
+      if (raw.byteLength - 2 <= 0 || raw.byteLength - 2 > MAX_VOICE_FRAME_SIZE) {
         return;
       }
-
-      if (frameType === FRAME_UPLINK_OPUS) {
-        if (session.inputMuted) return;
-        const payload = raw.subarray(2);
-        if (payload.byteLength === 0 || payload.byteLength > MAX_VOICE_FRAME_SIZE) {
-          return;
-        }
-        session.client.sendVoice(payload, codec);
-      }
-    } catch {
-      // 连接瞬时断开时忽略单帧异常
+      // 拷贝独立缓冲区入队，避免底层 WS 复写
+      const payload = new Uint8Array(raw.subarray(2));
+      session.pacer.push(payload, codec, false);
     }
   }
 
@@ -335,7 +460,8 @@ class VoiceSessionManager {
     session.outputMuted = nextOutput;
 
     if (inputChanged && nextInput) {
-      // 闭麦时发一帧空包确保说话绿灯立即关闭
+      // 闭麦时清空积压并立即发一帧空包熄灭说话绿灯
+      session.pacer.clear();
       try {
         session.client.sendVoice(new Uint8Array(0), Codec.OpusVoice);
       } catch {
@@ -359,6 +485,7 @@ class VoiceSessionManager {
 
     if (!session.closed) {
       session.closed = true;
+      session.pacer.close();
       this.sessions.delete(userId);
       await session.client.disconnect({ reasonMessage: reason }).catch(() => {});
       safeSendJson(session.ws, {

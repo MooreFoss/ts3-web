@@ -61,9 +61,17 @@ class Ts3CaptureProcessor extends AudioWorkletProcessor {
         let sumSq = 0;
         for (let c = 0; c < this.channels; c++) {
           const buf = this.buffers[c];
-          planar.set(buf, c * this.frameSize);
+          const base = c * this.frameSize;
           for (let i = 0; i < this.frameSize; i++) {
-            sumSq += buf[i] * buf[i];
+            let s = buf[i];
+            // 软限幅防削波：避免 VoiceMeeter 或高增益麦克风超过 ±1.0 产生刺耳削波电流声
+            if (s > 0.92) {
+              s = 0.92 + 0.08 * Math.tanh((s - 0.92) / 0.08);
+            } else if (s < -0.92) {
+              s = -0.92 + 0.08 * Math.tanh((s + 0.92) / 0.08);
+            }
+            planar[base + i] = s;
+            sumSq += s * s;
           }
         }
         const rms = Math.sqrt(sumSq / (this.frameSize * this.channels));
@@ -294,6 +302,8 @@ export class BrowserVoiceEngine {
   private pttPressed = false;
   private voxHoldUntil = 0;
   private wasTransmitting = false;
+  /** 停麦后多送 2 帧静音以冲刷 Opus 编码器内部 6.5ms 前瞻缓冲，防止尾音串进下句话开头爆音 */
+  private trailingFlushFrames = 0;
   private lastLevelEmitAt = 0;
   private lastEmittedLevel = -1;
   private lastEmittedTransmitting = false;
@@ -330,6 +340,7 @@ export class BrowserVoiceEngine {
   async startCapture(options: {
     deviceId?: string;
     audioMode: VoiceAudioMode;
+    browserProcessing?: boolean;
   }): Promise<{ deviceLabel: string }> {
     this.stopCapture();
     this.audioMode = options.audioMode;
@@ -342,14 +353,15 @@ export class BrowserVoiceEngine {
     }
 
     const isMusic = options.audioMode === "music";
+    const enableApm = !isMusic && (options.browserProcessing ?? true);
     const channels = isMusic ? 2 : 1;
     const codecByte = isMusic ? CODEC_OPUS_MUSIC : CODEC_OPUS_VOICE;
 
     const audioConstraints: MediaTrackConstraints = {
       deviceId: options.deviceId ? { exact: options.deviceId } : undefined,
-      echoCancellation: !isMusic,
-      noiseSuppression: !isMusic,
-      autoGainControl: !isMusic,
+      echoCancellation: enableApm,
+      noiseSuppression: enableApm,
+      autoGainControl: enableApm,
       channelCount: isMusic ? { ideal: 2 } : { ideal: 1 },
       sampleRate: { ideal: SAMPLE_RATE },
     };
@@ -361,7 +373,7 @@ export class BrowserVoiceEngine {
     this.mediaStream = stream;
     const deviceLabel = stream.getAudioTracks()[0]?.label || "默认麦克风";
 
-    // 配置 WebCodecs Opus 编码器（采用自然 VBR 减少人声瞬态毛刺，同时确保单帧 <= 484 字节）
+    // 配置 WebCodecs Opus 编码器：开启带内前向纠错 (useinbandfec) 与自然 VBR，大幅降低丢包/瞬态毛刺
     const primaryConfig: AudioEncoderConfig = {
       codec: "opus",
       sampleRate: SAMPLE_RATE,
@@ -369,8 +381,11 @@ export class BrowserVoiceEngine {
       bitrate: isMusic ? 112000 : 64000,
       bitrateMode: "variable",
       opus: {
+        format: "opus",
         frameDuration: 20000,
         complexity: isMusic ? 8 : 6,
+        useinbandfec: true,
+        usedtx: false,
       },
     };
     const fallbackConfig: AudioEncoderConfig = {
@@ -391,6 +406,7 @@ export class BrowserVoiceEngine {
     this.encoderChannels = channels;
     this.encoderCodecByte = codecByte;
     this.encoderTimestampUs = 0;
+    this.trailingFlushFrames = 0;
 
     const encoder = new AudioEncoder({
       output: (chunk) => {
@@ -410,10 +426,10 @@ export class BrowserVoiceEngine {
     encoder.configure(selectedConfig);
     this.encoder = encoder;
 
-    // 启动 48kHz AudioWorklet 采集管线，并通过静音 GainNode 连到 destination 保持实时线程高优先级
+    // 采集端使用 balanced 缓冲模式，避免 Windows WASAPI 与 TS3/VoiceMeeter 争抢超小缓冲产生采集撕裂
     const captureCtx = new AudioContext({
       sampleRate: SAMPLE_RATE,
-      latencyHint: "interactive",
+      latencyHint: "balanced",
     });
     this.captureCtx = captureCtx;
     if (captureCtx.state === "suspended") {
@@ -447,8 +463,9 @@ export class BrowserVoiceEngine {
       this.emitLevelThrottled(this.inputMuted ? 0 : level, shouldSend);
 
       if (shouldSend) {
-        const isStartOfSpeech = !this.wasTransmitting;
+        const isStartOfSpeech = !this.wasTransmitting && this.trailingFlushFrames === 0;
         this.wasTransmitting = true;
+        this.trailingFlushFrames = 0;
 
         // 起音帧做 4ms (192 samples) 线性淡入，避免 VOX/PTT 开启瞬间产生阶跃爆音
         if (isStartOfSpeech) {
@@ -461,26 +478,26 @@ export class BrowserVoiceEngine {
           }
         }
 
-        if (this.encoder && this.encoder.state === "configured") {
-          try {
-            const audioData = new AudioData({
-              format: "f32-planar",
-              sampleRate: SAMPLE_RATE,
-              numberOfFrames: FRAME_SAMPLES,
-              numberOfChannels: this.encoderChannels,
-              timestamp: this.encoderTimestampUs,
-              data: planar,
-            });
-            this.encoderTimestampUs += 20000;
-            this.encoder.encode(audioData);
-            audioData.close();
-          } catch {
-            // 忽略单帧编码异常
+        this.encodeFrame(planar);
+      } else if (this.wasTransmitting) {
+        // 首帧停麦：将当前帧柔和淡出，并安排后续 2 帧静音冲刷 Opus lookahead 缓冲
+        this.wasTransmitting = false;
+        const ramp = Math.min(240, FRAME_SAMPLES);
+        for (let c = 0; c < this.encoderChannels; c++) {
+          const base = c * FRAME_SAMPLES;
+          for (let i = 0; i < FRAME_SAMPLES; i++) {
+            planar[base + i] *= i < ramp ? 1 - i / ramp : 0;
           }
         }
-      } else if (this.wasTransmitting) {
-        this.wasTransmitting = false;
-        this.sendEndOfSpeech();
+        this.encodeFrame(planar);
+        this.trailingFlushFrames = 2;
+      } else if (this.trailingFlushFrames > 0) {
+        this.trailingFlushFrames--;
+        const silence = new Float32Array(FRAME_SAMPLES * this.encoderChannels);
+        this.encodeFrame(silence);
+        if (this.trailingFlushFrames === 0) {
+          this.sendEndOfSpeech();
+        }
       }
     };
 
@@ -488,6 +505,25 @@ export class BrowserVoiceEngine {
     worklet.connect(silentGain);
     silentGain.connect(captureCtx.destination);
     return { deviceLabel };
+  }
+
+  private encodeFrame(planar: Float32Array<ArrayBuffer>) {
+    if (!this.encoder || this.encoder.state !== "configured") return;
+    try {
+      const audioData = new AudioData({
+        format: "f32-planar",
+        sampleRate: SAMPLE_RATE,
+        numberOfFrames: FRAME_SAMPLES,
+        numberOfChannels: this.encoderChannels,
+        timestamp: this.encoderTimestampUs,
+        data: planar,
+      });
+      this.encoderTimestampUs += 20000;
+      this.encoder.encode(audioData);
+      audioData.close();
+    } catch {
+      // 忽略单帧编码异常
+    }
   }
 
   /** 将 UI 电平更新节流至 ~12fps，防止 50Hz React 重渲染阻塞主线程音频编解码 */

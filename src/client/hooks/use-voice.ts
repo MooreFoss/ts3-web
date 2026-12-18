@@ -18,6 +18,7 @@ interface VoicePrefs {
   outputDeviceId: string;
   activationMode: VoiceActivationMode;
   voxThreshold: number;
+  browserProcessing: boolean;
 }
 
 function loadVoicePrefs(): VoicePrefs {
@@ -30,6 +31,7 @@ function loadVoicePrefs(): VoicePrefs {
         outputDeviceId: parsed.outputDeviceId || "",
         activationMode: parsed.activationMode || "vox",
         voxThreshold: typeof parsed.voxThreshold === "number" ? parsed.voxThreshold : 12,
+        browserProcessing: parsed.browserProcessing ?? true,
       };
     }
   } catch {
@@ -40,6 +42,7 @@ function loadVoicePrefs(): VoicePrefs {
     outputDeviceId: "",
     activationMode: "vox",
     voxThreshold: 12,
+    browserProcessing: true,
   };
 }
 
@@ -88,6 +91,7 @@ export function useVoice(authenticated: boolean) {
     initialPrefs.activationMode
   );
   const [voxThreshold, setVoxThresholdState] = useState(initialPrefs.voxThreshold);
+  const [browserProcessing, setBrowserProcessingState] = useState(initialPrefs.browserProcessing);
   const [pttActive, setPttActiveState] = useState(false);
   const [inputLevel, setInputLevel] = useState(0);
   const [selfTransmitting, setSelfTransmitting] = useState(false);
@@ -217,6 +221,7 @@ export function useVoice(authenticated: boolean) {
             const { deviceLabel } = await engineRef.current.startCapture({
               deviceId: targetDevice || undefined,
               audioMode: targetMode,
+              browserProcessing,
             });
             setCaptureActive(true);
             setActiveDeviceLabel(deviceLabel);
@@ -280,6 +285,7 @@ export function useVoice(authenticated: boolean) {
         const { deviceLabel } = await engine.startCapture({
           deviceId: targetDevice || undefined,
           audioMode: targetMode,
+          browserProcessing,
         });
         setCaptureActive(true);
         setActiveDeviceLabel(deviceLabel);
@@ -403,6 +409,7 @@ export function useVoice(authenticated: boolean) {
     },
     [
       activationMode,
+      browserProcessing,
       cleanupAll,
       inputDeviceId,
       outputDeviceId,
@@ -434,6 +441,7 @@ export function useVoice(authenticated: boolean) {
         const { deviceLabel } = await engineRef.current.startCapture({
           deviceId: inputDeviceId || undefined,
           audioMode: stateRef.current.audioMode,
+          browserProcessing,
         });
         setCaptureActive(true);
         setActiveDeviceLabel(deviceLabel);
@@ -448,7 +456,7 @@ export function useVoice(authenticated: boolean) {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "mute", inputMuted: nextMuted }));
     }
-  }, [captureActive, inputDeviceId]);
+  }, [captureActive, inputDeviceId, browserProcessing]);
 
   const toggleOutputMute = useCallback(() => {
     const nextMuted = !stateRef.current.outputMuted;
@@ -467,6 +475,7 @@ export function useVoice(authenticated: boolean) {
           const { deviceLabel } = await engineRef.current.startCapture({
             deviceId: inputDeviceId || undefined,
             audioMode: mode,
+            browserProcessing,
           });
           setCaptureActive(true);
           setActiveDeviceLabel(deviceLabel);
@@ -480,7 +489,7 @@ export function useVoice(authenticated: boolean) {
         }
       }
     },
-    [inputDeviceId]
+    [inputDeviceId, browserProcessing]
   );
 
   const setInputDevice = useCallback(async (deviceId: string) => {
@@ -491,6 +500,7 @@ export function useVoice(authenticated: boolean) {
         const { deviceLabel } = await engineRef.current.startCapture({
           deviceId: deviceId || undefined,
           audioMode: stateRef.current.audioMode,
+          browserProcessing,
         });
         setCaptureActive(true);
         setActiveDeviceLabel(deviceLabel);
@@ -499,7 +509,31 @@ export function useVoice(authenticated: boolean) {
         toast.error(err instanceof Error ? err.message : "切换输入设备失败");
       }
     }
-  }, [persistPrefs]);
+  }, [persistPrefs, browserProcessing]);
+
+  const setBrowserProcessing = useCallback(
+    async (enabled: boolean) => {
+      setBrowserProcessingState(enabled);
+      persistPrefs({ browserProcessing: enabled });
+      if (stateRef.current.connected && engineRef.current && stateRef.current.audioMode === "voice") {
+        try {
+          await engineRef.current.startCapture({
+            deviceId: inputDeviceId || undefined,
+            audioMode: "voice",
+            browserProcessing: enabled,
+          });
+          toast.success(
+            enabled
+              ? "已开启浏览器降噪与回声消除"
+              : "已关闭浏览器降噪/AEC（原始麦克风直采，适合外置声卡或 VoiceMeeter）"
+          );
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : "切换降噪设置失败");
+        }
+      }
+    },
+    [inputDeviceId, persistPrefs]
+  );
 
   const setOutputDevice = useCallback(async (deviceId: string) => {
     setOutputDeviceIdState(deviceId);
@@ -593,6 +627,7 @@ export function useVoice(authenticated: boolean) {
     outputDeviceId,
     activationMode,
     voxThreshold,
+    browserProcessing,
     pttActive,
     inputLevel,
     selfTransmitting,
@@ -611,6 +646,7 @@ export function useVoice(authenticated: boolean) {
     setOutputDevice,
     setActivationMode,
     setVoxThreshold,
+    setBrowserProcessing,
     setPttActive,
     setSpeakerVolume,
     refreshDevices,
