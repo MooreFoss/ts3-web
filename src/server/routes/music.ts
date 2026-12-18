@@ -6,7 +6,7 @@ import { stream } from "hono/streaming";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
 import { parseFile } from "music-metadata";
-import { requireAuth, verifyInternalStreamToken } from "../auth.js";
+import { getRequestUser, requireAuth, verifyInternalStreamToken } from "../auth.js";
 import { baseConfig, getPublicSettings, getRuntimeSettings, updateStoredSettings } from "../config.js";
 import { musicManager } from "../music/manager.js";
 import {
@@ -68,7 +68,7 @@ const queueAddSchema = z.object({
   source: z.enum(["netease", "qqmusic", "bilibili", "url", "local"]).optional(),
   libraryId: z.string().optional(),
   playNow: z.boolean().optional().default(false),
-  requestedBy: z.string().optional().default("网页点歌"),
+  requestedBy: z.string().optional(),
 });
 
 const queueReorderSchema = z.object({
@@ -495,16 +495,17 @@ protectedRoutes.get("/search", async (c) => {
 
 protectedRoutes.post("/queue/add", zValidator("json", queueAddSchema), async (c) => {
   const body = c.req.valid("json");
+  const requestedBy = getRequestUser(c)?.username || body.requestedBy || "网页点歌";
   try {
     let track;
     if (body.libraryId) {
       const lib = await getLibraryItem(body.libraryId);
       if (!lib) return c.json({ error: "本地音频不存在" }, 404);
-      track = libraryItemToTrack(lib, body.requestedBy);
+      track = libraryItemToTrack(lib, requestedBy);
     } else if (body.item) {
-      track = searchResultToTrack(body.item, body.requestedBy);
+      track = searchResultToTrack(body.item, requestedBy);
     } else if (body.input) {
-      track = await resolveSmartInputToTrack(body.input, body.requestedBy, body.source || "netease");
+      track = await resolveSmartInputToTrack(body.input, requestedBy, body.source || "netease");
     } else {
       return c.json({ error: "请提供歌曲、链接或本地曲库 ID" }, 400);
     }

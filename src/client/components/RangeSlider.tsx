@@ -5,7 +5,7 @@ interface RangeSliderProps {
   min?: number;
   max: number;
   disabled?: boolean;
-  accent?: "purple" | "blue";
+  accent?: "purple" | "blue" | "emerald";
   onChange: (value: number) => void;
   onCommit?: (value: number) => void;
   className?: string;
@@ -60,11 +60,15 @@ export default function RangeSlider({
   const fillClass =
     accent === "purple"
       ? "bg-gradient-to-r from-indigo-400 via-purple-400 to-fuchsia-400"
+      : accent === "emerald"
+      ? "bg-gradient-to-r from-emerald-400 to-teal-400"
       : "bg-gradient-to-r from-sky-400 to-blue-400";
 
   const thumbRing =
     accent === "purple"
       ? "shadow-purple-400/50 border-purple-200"
+      : accent === "emerald"
+      ? "shadow-emerald-400/50 border-emerald-200"
       : "shadow-blue-400/50 border-blue-200";
 
   return (

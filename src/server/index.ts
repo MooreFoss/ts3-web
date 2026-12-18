@@ -5,14 +5,15 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { baseConfig } from "./config.js";
-import { isAuthenticated } from "./auth.js";
-import { getDb } from "./db.js";
+import { getAuthenticatedUser } from "./auth.js";
+import { getDb, type StoredUser } from "./db.js";
 import { authRoutes } from "./routes/auth.js";
 import { ts3Routes } from "./routes/ts3.js";
 import { musicRoutes } from "./routes/music.js";
 import { musicManager } from "./music/manager.js";
 import { liveStreamManager } from "./music/live-stream.js";
 import { registerChatCommands } from "./music/commands.js";
+import { voiceSessionManager } from "./ts3-voice.js";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -24,21 +25,111 @@ app.route("/api/music", musicRoutes);
 
 app.get("/api/health", (c) => c.json({ ok: true, time: Date.now() }));
 
-// VoiceMeeter / 浏览器麦克风实时音频推流 WebSocket 入口
+/** 辅助：从 WebSocket 握手请求解析当前登录用户并挂载到 context */
+async function extractBinary(data: unknown): Promise<Uint8Array | null> {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return new Uint8Array(await data.arrayBuffer());
+  }
+  return null;
+}
+
+// 网页独立身份 TS3 双向低延迟语音 & 聊天 WebSocket 入口（零转码透传 Opus）
+app.get(
+  "/ws/voice",
+  async (c, next) => {
+    const user = await getAuthenticatedUser(c);
+    if (!user) {
+      return c.text("Unauthorized", 401);
+    }
+    c.set("wsUser" as never, user as never);
+    return next();
+  },
+  upgradeWebSocket((c) => {
+    const user = c.get("wsUser" as never) as StoredUser;
+
+    return {
+      async onMessage(evt, ws) {
+        if (typeof evt.data === "string") {
+          try {
+            const msg = JSON.parse(evt.data) as {
+              type?: string;
+              channelId?: string;
+              channelPassword?: string;
+              inputMuted?: boolean;
+              outputMuted?: boolean;
+            };
+
+            if (msg.type === "join") {
+              await voiceSessionManager.join(user, ws, {
+                channelId: msg.channelId,
+                channelPassword: msg.channelPassword,
+                inputMuted: msg.inputMuted,
+                outputMuted: msg.outputMuted,
+              });
+            } else if (msg.type === "move" && msg.channelId) {
+              await voiceSessionManager.moveChannel(
+                user.id,
+                ws,
+                msg.channelId,
+                msg.channelPassword
+              );
+            } else if (msg.type === "mute") {
+              await voiceSessionManager.setMuteState(user.id, ws, {
+                inputMuted: msg.inputMuted,
+                outputMuted: msg.outputMuted,
+              });
+            } else if (msg.type === "leave") {
+              await voiceSessionManager.leave(user.id, ws, "主动退出频道");
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            try {
+              ws.send(JSON.stringify({ type: "error", message }));
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
+        const bin = await extractBinary(evt.data);
+        if (bin) {
+          voiceSessionManager.handleUplinkBinary(user.id, ws, bin);
+        }
+      },
+      onClose(_evt, ws) {
+        voiceSessionManager.leave(user.id, ws, "页面断开连接").catch(() => {});
+      },
+      onError(_evt, ws) {
+        voiceSessionManager.leave(user.id, ws, "连接异常断开").catch(() => {});
+      },
+    };
+  })
+);
+
+// VoiceMeeter / 浏览器麦克风兼容模式实时音频推流 WebSocket 入口（经由音乐 Bot 播放）
 app.get(
   "/ws/live",
   async (c, next) => {
-    if (!(await isAuthenticated(c))) {
+    const user = await getAuthenticatedUser(c);
+    if (!user) {
       return c.text("Unauthorized", 401);
     }
+    c.set("wsUser" as never, user as never);
     return next();
   },
-  upgradeWebSocket(() => {
+  upgradeWebSocket((c) => {
+    const user = c.get("wsUser" as never) as StoredUser;
     let sessionToken: string | null = null;
     let resumeOnStop = false;
 
     return {
-      onMessage(evt, ws) {
+      async onMessage(evt, ws) {
         if (typeof evt.data === "string") {
           try {
             const msg = JSON.parse(evt.data) as {
@@ -51,7 +142,7 @@ app.get(
 
             if (msg.type === "start") {
               const session = liveStreamManager.createSession({
-                streamer: msg.streamer || "网页用户",
+                streamer: msg.streamer || user.username || "网页用户",
                 deviceLabel: msg.deviceLabel || "VoiceMeeter / 麦克风",
                 onStop: () => {
                   musicManager.exitLiveMode(resumeOnStop).catch(() => {});
@@ -78,17 +169,9 @@ app.get(
 
         if (!sessionToken) return;
 
-        // 将前端 MediaRecorder 推送的二进制音频分片转为 Buffer 写入实时流
-        let buf: Buffer | null = null;
-        if (Buffer.isBuffer(evt.data)) {
-          buf = evt.data;
-        } else if (evt.data instanceof ArrayBuffer) {
-          buf = Buffer.from(evt.data);
-        } else if (ArrayBuffer.isView(evt.data)) {
-          buf = Buffer.from(evt.data.buffer, evt.data.byteOffset, evt.data.byteLength);
-        }
-
-        if (!buf || buf.length === 0) return;
+        const raw = await extractBinary(evt.data);
+        if (!raw || raw.byteLength === 0) return;
+        const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
 
         const isFirstChunk = liveStreamManager.pushChunk(sessionToken, buf);
         if (isFirstChunk) {
@@ -98,7 +181,7 @@ app.get(
             .enterLiveMode(
               streamUrl,
               state.deviceLabel || "VoiceMeeter",
-              state.streamer || "网页用户"
+              state.streamer || user.username || "网页用户"
             )
             .then(() => {
               ws.send(JSON.stringify({ type: "streaming" }));

@@ -17,6 +17,7 @@ import type {
   SearchResult,
   StoredSettings,
   Track,
+  UserPublic,
 } from "@shared/types";
 
 export class ApiError extends Error {
@@ -45,11 +46,27 @@ export function fetchAuthStatus(): Promise<AuthStatus> {
   return fetchJSON<AuthStatus>("/api/auth/status");
 }
 
-export function login(password: string, remember = true): Promise<{ success: boolean }> {
+export function login(
+  username: string,
+  password: string,
+  remember = true
+): Promise<{ success: boolean; mustChangePassword: boolean; user: UserPublic }> {
   return fetchJSON("/api/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ password, remember }),
+    body: JSON.stringify({ username, password, remember }),
+  });
+}
+
+export function changePassword(payload: {
+  currentPassword?: string;
+  newPassword: string;
+  logoutOtherDevices?: boolean;
+}): Promise<{ success: boolean; user: UserPublic }> {
+  return fetchJSON("/api/auth/change-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }
 
@@ -76,8 +93,11 @@ export async function fetchClientDetail(clid: string): Promise<ClientInfo> {
   return data.client;
 }
 
-export async function pokeClient(clid: string, message?: string): Promise<void> {
-  await fetchJSON("/api/ts3/poke", {
+export async function pokeClient(
+  clid: string,
+  message?: string
+): Promise<{ success: boolean; identity: "user" | "bot"; sender?: string }> {
+  return fetchJSON("/api/ts3/poke", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ clid, message }),
@@ -88,8 +108,9 @@ export async function sendMessage(options: {
   clid?: string;
   message: string;
   server?: boolean;
-}): Promise<void> {
-  await fetchJSON("/api/ts3/message", {
+  mode?: "private" | "channel" | "server";
+}): Promise<{ success: boolean; identity: "user" | "bot"; sender?: string }> {
+  return fetchJSON("/api/ts3/message", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(options),

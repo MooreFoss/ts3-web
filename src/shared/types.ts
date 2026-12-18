@@ -168,9 +168,39 @@ export interface MusicSettingsPublic {
   audioBotId: string;
 }
 
+export interface UserPublic {
+  id: string;
+  username: string;
+  /** 进入 TS3 服务器时展示的强制 [web] 前缀昵称 */
+  ts3Nickname: string;
+  ts3Uid: string;
+  mustChangePassword: boolean;
+  createdAt: number;
+  lastLoginAt: number;
+}
+
 export interface AuthStatus {
   authenticated: boolean;
   authEnabled: boolean;
+  mustChangePassword: boolean;
+  user: UserPublic | null;
+}
+
+/** 网页独立 TS3 语音/聊天会话状态 */
+export type VoiceAudioMode = "voice" | "music";
+export type VoiceActivationMode = "vox" | "ptt" | "always";
+
+export interface VoiceSessionState {
+  connected: boolean;
+  connecting: boolean;
+  clid: string | null;
+  channelId: string | null;
+  nickname: string | null;
+  uid: string | null;
+  inputMuted: boolean;
+  outputMuted: boolean;
+  audioMode: VoiceAudioMode;
+  error?: string | null;
 }
 
 export interface QqQrLoginSession {

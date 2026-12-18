@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { ListMusic, MessageSquare, Mic, Settings, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import type { ClientInfo } from "@shared/types";
@@ -6,8 +6,11 @@ import * as api from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
 import { useChatMessages, useNotification, useTS3Data } from "@/hooks/use-ts3";
 import { useMusic } from "@/hooks/use-music";
+import { useVoice } from "@/hooks/use-voice";
 import LoginGate from "@/components/LoginGate";
+import AccountModal from "@/components/AccountModal";
 import Header from "@/components/Header";
+import VoiceChatBar from "@/components/VoiceChatBar";
 import UserList from "@/components/UserList";
 import UserDetail from "@/components/UserDetail";
 import MessagePanel from "@/components/MessagePanel";
@@ -25,15 +28,57 @@ export default function App() {
   const ts3 = useTS3Data(auth.authenticated, notify.enabled);
   const chat = useChatMessages();
   const music = useMusic(auth.authenticated);
+  const voice = useVoice(auth.authenticated);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("queue");
   const [selectedClient, setSelectedClient] = useState<ClientInfo | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
+  const [showAccountModal, setShowAccountModal] = useState(false);
   const [pokeMessage, setPokeMessage] = useState("");
   const [messageInput, setMessageInput] = useState("");
-  const [messageTarget, setMessageTarget] = useState("server");
+  const [messageTarget, setMessageTarget] = useState("channel");
   const [sendingMessage, setSendingMessage] = useState(false);
+
+  // 用于去重：已加入个人 TS3 连接时，相同频道/服务器消息可能同时经由 SSE 和个人连接到达
+  const recentMsgKeysRef = useRef<Map<string, number>>(new Map());
+  const shouldAcceptIncoming = useCallback(
+    (invoker: string, msg: string, targetmode: string) => {
+      const now = Date.now();
+      const key = `${targetmode}|${invoker}|${msg}`;
+      const last = recentMsgKeysRef.current.get(key);
+      if (last && now - last < 1500) return false;
+      recentMsgKeysRef.current.set(key, now);
+      if (recentMsgKeysRef.current.size > 60) {
+        for (const [k, ts] of recentMsgKeysRef.current) {
+          if (now - ts > 5000) recentMsgKeysRef.current.delete(k);
+        }
+      }
+      return true;
+    },
+    []
+  );
+
+  // 将个人 TS3 连接收到的专属私聊 / 频道消息 / 戳一戳分发至消息面板
+  useEffect(() => {
+    voice.setPersonalHandlers({
+      onIncomingText: (ev) => {
+        if (!shouldAcceptIncoming(ev.invoker, ev.msg, ev.targetmode)) return;
+        chat.addIncoming(ev.invoker, ev.msg, ev.targetmode);
+        if (ev.targetmode === "private") {
+          toast.info(`收到 ${ev.invoker} 的私聊：${ev.msg}`);
+        }
+      },
+      onIncomingPoke: (ev) => {
+        chat.addSystem(
+          `${ev.invoker} 戳了你${ev.message ? `: ${ev.message}` : ""}`
+        );
+      },
+      onClientsRefresh: () => {
+        setTimeout(() => ts3.refreshClients(), 350);
+      },
+    });
+  }, [voice, chat, ts3, shouldAcceptIncoming]);
 
   // 将 SSE 事件分发给聊天日志、音乐状态和本地曲库
   useEffect(() => {
@@ -44,18 +89,29 @@ export default function App() {
         } else if (type === "clientdisconnect") {
           chat.addSystem(`${data.nickname || "未知用户"} 下线了`);
         } else if (type === "textmessage") {
-          chat.addIncoming(
-            data.invoker,
-            data.msg,
-            data.targetmode as "private" | "server" | "channel"
-          );
+          const mode = (data.targetmode as "private" | "server" | "channel") || "channel";
+          // 已加入个人语音时，跳过自己刚发出的回环以及 SSE 上与个人私聊无关的 WebBot 私聊
+          if (voice.state.connected && voice.state.nickname && data.invoker === voice.state.nickname) {
+            return;
+          }
+          if (!shouldAcceptIncoming(data.invoker, data.msg, mode)) return;
+          chat.addIncoming(data.invoker, data.msg, mode);
         }
       },
       onMusicState: music.applyState,
       onMusicLibrary: music.setLibrary,
       onMusicHistory: music.setHistory,
     });
-  }, [ts3, chat, music.applyState, music.setLibrary, music.setHistory]);
+  }, [
+    ts3,
+    chat,
+    music.applyState,
+    music.setLibrary,
+    music.setHistory,
+    voice.state.connected,
+    voice.state.nickname,
+    shouldAcceptIncoming,
+  ]);
 
   const viewDetail = useCallback(async (clid: string) => {
     setDetailLoading(true);
@@ -72,9 +128,10 @@ export default function App() {
   const handlePoke = useCallback(
     async (clid: string, nickname: string) => {
       try {
-        await api.pokeClient(clid, pokeMessage || undefined);
-        toast.success(`已戳 ${nickname}`);
-        chat.addSystem(`已戳 ${nickname}${pokeMessage ? `: ${pokeMessage}` : ""}`);
+        const res = await api.pokeClient(clid, pokeMessage || undefined);
+        const byWho = res.identity === "user" && res.sender ? `（以 ${res.sender} 身份）` : "";
+        toast.success(`已戳 ${nickname}${byWho}`);
+        chat.addSystem(`已戳 ${nickname}${byWho}${pokeMessage ? `: ${pokeMessage}` : ""}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "戳一戳失败");
       }
@@ -89,30 +146,44 @@ export default function App() {
     [music]
   );
 
+  const handleJoinOrMoveChannel = useCallback(
+    (channelId: string) => {
+      if (voice.state.connected) {
+        voice.moveChannel(channelId);
+      } else {
+        voice.join({ channelId });
+      }
+    },
+    [voice]
+  );
+
   const handleSendMessage = useCallback(async () => {
     if (!messageInput.trim()) return;
     setSendingMessage(true);
+    const text = messageInput.trim();
     const isServer = messageTarget === "server";
+    const isChannel = messageTarget === "channel";
+    const mode = isServer ? "server" : isChannel ? "channel" : "private";
     try {
       await api.sendMessage({
-        clid: isServer ? undefined : messageTarget,
-        message: messageInput.trim(),
+        clid: mode === "private" ? messageTarget : undefined,
+        message: text,
         server: isServer,
+        mode,
       });
       const targetName = isServer
-        ? "服务器"
+        ? "服务器全局"
+        : isChannel
+        ? `频道 ${ts3.getChannelName(voice.state.channelId || "") || "当前"}`
         : ts3.clients.find((c) => c.clid === messageTarget)?.nickname || messageTarget;
-      chat.addOutgoing(
-        `→ ${targetName}: ${messageInput.trim()}`,
-        isServer ? "server" : "private"
-      );
+      chat.addOutgoing(`→ ${targetName}: ${text}`, mode);
       setMessageInput("");
-    } catch {
-      toast.error("消息发送失败");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "消息发送失败");
     } finally {
       setSendingMessage(false);
     }
-  }, [messageInput, messageTarget, ts3.clients, chat]);
+  }, [messageInput, messageTarget, ts3, voice.state.channelId, chat]);
 
   const focusMessageInput = useCallback((clid: string) => {
     setActiveTab("messages");
@@ -129,7 +200,15 @@ export default function App() {
   }
 
   if (!auth.authenticated) {
-    return <LoginGate onLogin={auth.signIn} />;
+    return (
+      <LoginGate
+        mustChangePassword={auth.mustChangePassword}
+        pendingUser={auth.user}
+        onLogin={auth.signIn}
+        onSetPassword={(newPassword) => auth.updatePassword({ newPassword })}
+        onLogout={auth.signOut}
+      />
+    );
   }
 
   const tabs: Array<{
@@ -154,7 +233,11 @@ export default function App() {
       id: "voicemeeter",
       label: "VoiceMeeter 推流",
       icon: <Mic className="w-4 h-4" />,
-      badge: music.state.liveStream.active ? "LIVE" : undefined,
+      badge:
+        music.state.liveStream.active ||
+        (voice.state.connected && voice.state.audioMode === "music")
+          ? "LIVE"
+          : undefined,
     },
     {
       id: "messages",
@@ -172,29 +255,80 @@ export default function App() {
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-blue-950 to-slate-950 text-white">
       <Header
+        user={auth.user}
+        voiceConnected={voice.state.connected}
         hasTs3Error={Boolean(ts3.error)}
         botConnected={music.state.botConnected}
         isLive={music.state.status === "live"}
         notifyEnabled={notify.enabled}
         authEnabled={auth.authEnabled}
         onToggleNotify={notify.toggle}
-        onLogout={auth.signOut}
+        onOpenAccount={() => setShowAccountModal(true)}
+        onLogout={() => {
+          voice.leave();
+          auth.signOut();
+        }}
       />
+
+      {showAccountModal && auth.user && (
+        <AccountModal
+          user={auth.user}
+          onClose={() => setShowAccountModal(false)}
+          onChangePassword={auth.updatePassword}
+        />
+      )}
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-5">
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
-          {/* 左侧：在线用户与一键召唤音乐 Bot */}
-          <div className="lg:col-span-1">
+          {/* 左侧：网页语音通话条 + 在线用户列表 */}
+          <div className="lg:col-span-1 space-y-4">
+            {auth.user && (
+              <VoiceChatBar
+                user={auth.user}
+                voiceState={voice.state}
+                channels={ts3.channels}
+                getChannelName={ts3.getChannelName}
+                inputDevices={voice.inputDevices}
+                outputDevices={voice.outputDevices}
+                inputDeviceId={voice.inputDeviceId}
+                outputDeviceId={voice.outputDeviceId}
+                activationMode={voice.activationMode}
+                voxThreshold={voice.voxThreshold}
+                pttActive={voice.pttActive}
+                inputLevel={voice.inputLevel}
+                selfTransmitting={voice.selfTransmitting}
+                onJoin={(channelId) => voice.join({ channelId, audioMode: "voice" })}
+                onLeave={voice.leave}
+                onMoveChannel={voice.moveChannel}
+                onToggleInputMute={voice.toggleInputMute}
+                onToggleOutputMute={voice.toggleOutputMute}
+                onSetAudioMode={voice.setAudioMode}
+                onSetInputDevice={voice.setInputDevice}
+                onSetOutputDevice={voice.setOutputDevice}
+                onSetActivationMode={voice.setActivationMode}
+                onSetVoxThreshold={voice.setVoxThreshold}
+                onSetPttActive={voice.setPttActive}
+                onRefreshDevices={() => voice.refreshDevices(true)}
+              />
+            )}
+
             <UserList
               clients={ts3.clients}
               loading={ts3.loading}
               error={ts3.error}
               pokeMessage={pokeMessage}
               botChannelId={music.state.botChannelId}
+              voiceConnected={voice.state.connected}
+              selfClid={voice.state.clid}
+              selfChannelId={voice.state.channelId}
+              speakingClids={voice.speakingClids}
+              speakerVolumes={voice.speakerVolumes}
               getChannelName={ts3.getChannelName}
               onViewDetail={viewDetail}
               onPoke={handlePoke}
               onSummonBot={handleSummonBot}
+              onJoinChannel={handleJoinOrMoveChannel}
+              onSpeakerVolumeChange={voice.setSpeakerVolume}
               onPokeMessageChange={setPokeMessage}
               onRefresh={ts3.refreshClients}
             />
@@ -276,11 +410,36 @@ export default function App() {
                   onPlaySfx={music.playSfx}
                 />
               )}
-              {activeTab === "voicemeeter" && <VoiceMeeterTab musicState={music.state} />}
+              {activeTab === "voicemeeter" && auth.user && (
+                <VoiceMeeterTab
+                  user={auth.user}
+                  musicState={music.state}
+                  channels={ts3.channels}
+                  voiceState={voice.state}
+                  voiceInputLevel={voice.inputLevel}
+                  voiceInputDeviceId={voice.inputDeviceId}
+                  voiceDevices={voice.inputDevices}
+                  webCodecsSupported={voice.webCodecsSupported}
+                  onRefreshVoiceDevices={voice.refreshDevices}
+                  onStartDirectMusic={({ deviceId, channelId }) =>
+                    voice.join({ channelId, deviceId, audioMode: "music" })
+                  }
+                  onStopDirectMusic={() => voice.setAudioMode("voice")}
+                  onToggleDirectMute={voice.toggleInputMute}
+                />
+              )}
               {activeTab === "messages" && (
                 <MessagePanel
                   messages={chat.messages}
                   clients={ts3.clients}
+                  voiceConnected={voice.state.connected}
+                  voiceNickname={voice.state.nickname}
+                  selfClid={voice.state.clid}
+                  currentChannelName={
+                    voice.state.channelId
+                      ? ts3.getChannelName(voice.state.channelId)
+                      : undefined
+                  }
                   messageInput={messageInput}
                   messageTarget={messageTarget}
                   sendingMessage={sendingMessage}

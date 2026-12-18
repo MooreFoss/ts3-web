@@ -2,6 +2,7 @@
   "host": "your-ts3-server.example.com",
   "queryPort": 10011,
   "serverPort": 9987,
+  "serverPassword": "",
   "username": "serveradmin",
   "password": "your-serverquery-password",
   "nickname": "WebBot",

@@ -42,8 +42,8 @@ server {
         chunked_transfer_encoding on;
     }
 
-    # VoiceMeeter / 本地麦克风 WebSocket 实时推流通道
-    location /ws/live {
+    # 网页双向语音聊天 (/ws/voice) 与 VoiceMeeter 推流 (/ws/live) WebSocket 通道
+    location /ws/ {
         proxy_pass http://127.0.0.1:3100;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $ts3web_connection_upgrade;

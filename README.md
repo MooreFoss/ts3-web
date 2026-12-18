@@ -1,10 +1,16 @@
-# ts3-web — TeamSpeak 3 音乐点歌台 & 实时管理控制台
+# ts3-web — TeamSpeak 3 音乐点歌台 & 网页语音聊天控制台
 
-基于 **Vite 6 + React 19 + Tailwind CSS v4 + Hono (Node 22+)** 的现代轻量全栈 TeamSpeak 3 Web 管理与音乐点歌系统，配合 **TS3AudioBot** 实现高音质 Opus Music 推流、多平台点歌、持久化曲库与音效板、以及 **VoiceMeeter / 本地麦克风网页实时推流**。
+基于 **Vite 6 + React 19 + Tailwind CSS v4 + Hono (Node 22+)** 的现代轻量全栈 TeamSpeak 3 Web 管理、**网页低延迟双向语音聊天**与音乐点歌系统，配合 **TS3AudioBot** 与纯 TypeScript 的 **`@honeybbq/teamspeak`** 实现免客户端网页开黑、高音质 Opus Music 推流、多平台点歌、持久化曲库与音效板、以及 **VoiceMeeter 极速直通推流**。
 
 ---
 
 ## 核心功能
+
+### 0. 多用户账号与网页低延迟双向语音聊天
+- **多设备账号体系**：首次访问输入「用户名 + 服务器准入密码 (`AUTH_PASSWORD`)」即可自动注册并引导设置个人密码，随后在电脑/手机等多台设备均使用个人密码登录（30 天免密 `HttpOnly` Cookie），并自动记录每一首歌的点歌人归属。
+- **独立 TS3 身份 & `[web]` 强制前缀**：每个账号服务端持久化保存专属 TS3 Identity（跨设备 UID 保持不变），加入服务器时强制携带 **`[web]` 前缀**（如 `[web]Admin`）；同账号在另一设备加入语音时自动平滑接管，防止频道重影与回声。
+- **零转码超低延迟双向语音（~80–150ms）**：浏览器采用 `AudioWorklet (20ms 帧) + WebCodecs 原生 Opus` 经现有 HTTPS/WSS (`/ws/voice`) 直发后端 `@honeybbq/teamspeak` UDP 协议，**无需额外部署 Rust 容器，也无需额外放行公网 UDP 端口**；支持自由切换频道、开麦/闭麦/听筒静音、语音激活 (VOX) / 按键说话 (PTT) / 自由麦、说话绿灯高亮、以及**按成员独立调节音量 (0%–200%)**。
+- **个人身份文字聊天与戳一戳**：加入网页语音后，发频道消息、服务器消息、私聊与戳人（Poke）均以你本人的 `[web]用户名` 身份直接发送，对方回复的私聊与戳一戳也仅推送给本人。
 
 ### 1. 六大音乐来源
 - **网易云音乐**：对接 `moefurina/ncm-api` 容器，支持搜索、链接点歌、**网页 App 扫码登录**或手动粘贴 `MUSIC_U` 解锁黑胶 VIP 完整曲目。
@@ -12,7 +18,7 @@
 - **哔哩哔哩（B站）**：支持关键词搜索、完整链接、`b23.tv` 短链、纯 `BV号` 与分 P（`?p=2`）；开播时由 `yt-dlp` 仅提取纯音频轨并经服务端自动注入防盗链 `Referer` 与可选 `SESSDATA` 流式中转。
 - **音频直链 / 网络电台**：支持 MP3 / FLAC / OGG / WAV / M3U8 直链播放（内置防 SSRF 校验）。
 - **本地持久曲库 & 音效板（Soundboard）**：支持拖拽上传音频（上限 100MB），`music-metadata` 自动解析歌名/歌手/时长并持久化保存在 `./data/`；点击音效板按钮自动 **记录当前歌曲进度 → 插播音效 → 播完断点续播原歌**。
-- **VoiceMeeter / 本地麦克风网页实时推流**：HTTPS 网页枚举本机音频输入设备（自动优先识别 VoiceMeeter 虚拟总线），强制关闭浏览器降噪/回声消除/AGC 保留 **48kHz 立体声**，配实时音量电平表与静音开关，经 WSS `/ws/live` → FFmpeg 低延迟转码 Ogg/Opus 推送到独立音乐 Bot，与你的说话人声彻底分离。
+- **VoiceMeeter / 本地麦克风网页实时推流**：默认采用 **极速低延迟直通模式（~100ms）**，HTTPS 网页枚举本机音频输入设备（自动优先识别 VoiceMeeter 虚拟总线），强制关闭降噪/回声消除/AGC，经 WebCodecs 48kHz 立体声 `Opus Music 128kbps` 直发 TS3 UDP，不抢占音乐 Bot；同时保留经由音乐 Bot 的兼容推流模式。
 
 ### 2. 播控、历史与音质优化
 - **跨平台动态响度均衡（默认开启）**：服务端通过 FFmpeg **EBU R128 (`loudnorm=I=-16:TP=-1.5:LRA=11`)** 统一各平台输出响度并防止切歌峰值炸麦；播控栏支持一键切换「响度均衡 / 原声直通」，设置中可自定义目标 LUFS（-24 ~ -10），支持无缝进度条 Seek。
@@ -74,7 +80,7 @@ docker compose ps
 
 ### 3. 配置 HTTPS 反向代理（VoiceMeeter 推流必需）
 
-浏览器仅允许在 **HTTPS** 域名或 `http://localhost` 下调用麦克风 / VoiceMeeter 设备。参考模板 [deploy/nginx/ts3-web.conf.example](deploy/nginx/ts3-web.conf.example) 配置 Nginx（已预置 SSE 禁缓冲、`/ws/live` WebSocket 升级与 `100m` 上传上限）。
+浏览器仅允许在 **HTTPS** 域名或 `http://localhost` 下调用麦克风 / VoiceMeeter 设备。参考模板 [deploy/nginx/ts3-web.conf.example](deploy/nginx/ts3-web.conf.example) 配置 Nginx（已预置 SSE 禁缓冲、`/ws/` WebSocket 升级与 `100m` 上传上限）。
 
 ---
 

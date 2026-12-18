@@ -8,6 +8,8 @@ const ConfigSchema = z.object({
   host: z.string().default("127.0.0.1"),
   queryPort: z.coerce.number().default(10011),
   serverPort: z.coerce.number().default(9987),
+  /** TS3 语音服务器进入密码（可选，供网页客户端直连 UDP 语音协议） */
+  serverPassword: z.string().default(""),
   username: z.string().default("serveradmin"),
   password: z.string().default(""),
   nickname: z.string().default("WebBot"),
@@ -89,6 +91,7 @@ function loadBaseConfig(): AppConfig {
   if (process.env.TS3_HOST) parsed.host = process.env.TS3_HOST;
   if (process.env.TS3_QUERY_PORT) parsed.queryPort = Number(process.env.TS3_QUERY_PORT);
   if (process.env.TS3_SERVER_PORT) parsed.serverPort = Number(process.env.TS3_SERVER_PORT);
+  if (process.env.TS3_SERVER_PASSWORD !== undefined) parsed.serverPassword = process.env.TS3_SERVER_PASSWORD;
   if (process.env.TS3_USERNAME) parsed.username = process.env.TS3_USERNAME;
   if (process.env.TS3_PASSWORD) parsed.password = process.env.TS3_PASSWORD;
   if (process.env.TS3_NICKNAME) parsed.nickname = process.env.TS3_NICKNAME;

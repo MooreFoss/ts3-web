@@ -14,7 +14,7 @@ interface GlassSelectProps {
   icon?: ReactNode;
   disabled?: boolean;
   size?: "sm" | "md";
-  accent?: "purple" | "rose" | "blue";
+  accent?: "purple" | "rose" | "blue" | "emerald";
   className?: string;
   onChange: (value: string) => void;
 }
@@ -69,6 +69,11 @@ export default function GlassSelect({
       openBorder: "border-blue-400/60 ring-2 ring-blue-500/20",
       activeItem: "bg-blue-500/20 text-blue-200",
       check: "text-blue-300",
+    },
+    emerald: {
+      openBorder: "border-emerald-400/60 ring-2 ring-emerald-500/20",
+      activeItem: "bg-emerald-500/20 text-emerald-200",
+      check: "text-emerald-300",
     },
   }[accent];
 
