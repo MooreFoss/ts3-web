@@ -7,6 +7,7 @@ import { ts3Manager, type EventCallback } from "../ts3.js";
 import { voiceSessionManager } from "../ts3-voice.js";
 import { formatWebNickname } from "../users.js";
 import { musicManager } from "../music/manager.js";
+import { recapRecorder } from "../recap/recorder.js";
 
 const pokeSchema = z.object({
   clid: z.string().min(1),
@@ -145,11 +146,20 @@ ts3Routes.get("/events", (c) => {
     // 尝试保持 ServerQuery 连接
     ts3Manager.connect().catch(() => {});
 
-    // 首次建连立即推送一次当前音乐状态，实现多端打开即同步
+    // 首次建连 / 断线重连立即同步当前音乐与开黑录制状态，防多端状态失真
     await stream.writeSSE({
       event: "music_state",
       data: JSON.stringify(musicManager.getState()),
     });
+    try {
+      const recapStatus = await recapRecorder.getStatus();
+      await stream.writeSSE({
+        event: "recap_status",
+        data: JSON.stringify(recapStatus),
+      });
+    } catch {
+      // ignore
+    }
 
     const listener: EventCallback = (event, data) => {
       stream

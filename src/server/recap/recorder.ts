@@ -115,6 +115,8 @@ interface ActiveRecording {
   activeUtterances: Map<string, ActiveUtteranceState>;
   /** 已封口的全部说话段 */
   utterances: RecapUtterance[];
+  /** 单调递增说话段序号，杜绝丢弃短杂音后 ID 重复 */
+  nextUtteranceSeq: number;
   /** 最近一次封口的说话人与时间，用于统计接话 CP 关系 */
   lastFinishedUtterance: { speaker: string; endMs: number } | null;
   interactions: Map<string, { from: string; to: string; replyCount: number; totalGapMs: number }>;
@@ -369,6 +371,7 @@ class RecapRecorderManager {
         speakers: new Map(),
         activeUtterances: new Map(),
         utterances: [],
+        nextUtteranceSeq: 1,
         lastFinishedUtterance: null,
         interactions: new Map(),
         timelineBuckets: new Map(),
@@ -676,7 +679,7 @@ class RecapRecorderManager {
       }
 
       utt = {
-        id: `utt-${rec.utterances.length + rec.activeUtterances.size + 1}`,
+        id: `utt-${rec.nextUtteranceSeq++}`,
         speaker,
         uid,
         startTick: tick,

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { toast } from "sonner";
 import type {
   DailyRecapReport,
+  RecapHighlightCategory,
   RecapLiveStatus,
   RecapSessionDetail,
   RecapSessionListItem,
@@ -29,17 +30,38 @@ const INITIAL_STATUS: RecapLiveStatus = {
   error: null,
 };
 
+const STORAGE_SELECTED_KEY = "ts3web_recap_selected_id";
+
 export function useRecap(enabled: boolean) {
   const [status, setStatus] = useState<RecapLiveStatus>(INITIAL_STATUS);
   const [sessions, setSessions] = useState<RecapSessionListItem[]>([]);
   const [dailyReports, setDailyReports] = useState<DailyRecapReport[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedIdState] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(STORAGE_SELECTED_KEY);
+    } catch {
+      return null;
+    }
+  });
   const [detail, setDetail] = useState<RecapSessionDetail | null>(null);
   const [loadingList, setLoadingList] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [generatingDay, setGeneratingDay] = useState<string | null>(null);
-  const selectedIdRef = useRef<string | null>(null);
+
+  const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
+  /** 递增请求序号：彻底杜绝快速切换场次时慢请求后返回覆盖当前详情的竞态错位 */
+  const detailReqSeqRef = useRef(0);
+
+  const setSelectedId = useCallback((id: string | null) => {
+    setSelectedIdState(id);
+    try {
+      if (id) localStorage.setItem(STORAGE_SELECTED_KEY, id);
+      else localStorage.removeItem(STORAGE_SELECTED_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const refreshList = useCallback(async () => {
     setLoadingList(true);
@@ -51,25 +73,35 @@ export function useRecap(enabled: boolean) {
       setStatus(st);
       setSessions(list.sessions);
       setDailyReports(list.dailyReports);
-      if (!selectedIdRef.current && list.sessions.length > 0) {
+
+      const cur = selectedIdRef.current;
+      if (list.sessions.length === 0) {
+        if (cur) setSelectedId(null);
+      } else if (!cur || !list.sessions.some((s) => s.id === cur)) {
         setSelectedId(list.sessions[0].id);
       }
     } catch {
-      // 忽略初次刷新错误
+      // 忽略初次或断线瞬态失败
     } finally {
       setLoadingList(false);
     }
-  }, []);
+  }, [setSelectedId]);
 
   const loadDetail = useCallback(async (id: string) => {
+    const seq = ++detailReqSeqRef.current;
     setLoadingDetail(true);
     try {
       const d = await api.fetchRecapSessionDetail(id);
+      // 仅当仍然是最新请求且依然选中该场次时才写入，防竞态覆盖
+      if (seq !== detailReqSeqRef.current || selectedIdRef.current !== id) return;
       setDetail(d);
     } catch (err) {
+      if (seq !== detailReqSeqRef.current) return;
       toast.error(err instanceof Error ? err.message : "加载场次详情失败");
     } finally {
-      setLoadingDetail(false);
+      if (seq === detailReqSeqRef.current) {
+        setLoadingDetail(false);
+      }
     }
   }, []);
 
@@ -80,13 +112,33 @@ export function useRecap(enabled: boolean) {
 
   useEffect(() => {
     if (!enabled || !selectedId) {
+      detailReqSeqRef.current += 1;
       setDetail(null);
       return;
     }
     loadDetail(selectedId);
   }, [enabled, selectedId, loadDetail]);
 
-  // 录制中前端本地每秒递增计时，防止偶发网络抖动造成秒表卡顿
+  // 标签页切回可见或网络恢复时自动补拉最新状态与详情（防止后台休眠期间漏掉 SSE）
+  useEffect(() => {
+    if (!enabled) return;
+    const handleSync = () => {
+      if (document.visibilityState === "visible") {
+        refreshList();
+        if (selectedIdRef.current) {
+          loadDetail(selectedIdRef.current);
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", handleSync);
+    window.addEventListener("online", handleSync);
+    return () => {
+      document.removeEventListener("visibilitychange", handleSync);
+      window.removeEventListener("online", handleSync);
+    };
+  }, [enabled, refreshList, loadDetail]);
+
+  // 录制中前端本地每秒递增计时
   useEffect(() => {
     if (!status.recording || !status.startedAt) return;
     const timer = window.setInterval(() => {
@@ -113,7 +165,6 @@ export function useRecap(enabled: boolean) {
       aiStage?: string;
       aiError?: string;
     }) => {
-      // 快速更新当前进度，避免整表抖动
       if (payload.sessionId && payload.aiStatus === "analyzing") {
         setSessions((prev) =>
           prev.map((s) =>
@@ -154,7 +205,7 @@ export function useRecap(enabled: boolean) {
         loadDetail(payload.sessionId);
       }
     },
-    [refreshList, loadDetail]
+    [refreshList, loadDetail, setSelectedId]
   );
 
   const startRecording = useCallback(async (channelId?: string) => {
@@ -167,23 +218,26 @@ export function useRecap(enabled: boolean) {
     }
   }, []);
 
-  const stopRecording = useCallback(async () => {
+  const stopRecording = useCallback(async (): Promise<RecapSessionDetail | null> => {
     try {
       const res = await api.stopRecapRecording();
       setStatus(res.status);
+      detailReqSeqRef.current += 1;
       setSelectedId(res.session.id);
       setDetail(res.session);
       await refreshList();
-      toast.success("已停止录制，完整录音与声学统计已保存（可随时点击 AI 生成战报）");
+      toast.success("已停止录制，完整录音与声学统计已保存（可随时点击生成 AI 战报）");
+      return res.session;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "停止录制失败");
+      return null;
     }
-  }, [refreshList]);
+  }, [refreshList, setSelectedId]);
 
   const triggerAnalyze = useCallback(async (id: string, options?: { forceRestart?: boolean }) => {
     try {
       const res = await api.analyzeRecapSessionApi(id, options);
-      setDetail(res.session);
+      if (selectedIdRef.current === id) setDetail(res.session);
       setSessions((prev) =>
         prev.map((s) =>
           s.id === id
@@ -198,50 +252,6 @@ export function useRecap(enabled: boolean) {
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "启动 AI 分析失败");
-    }
-  }, []);
-
-  const createCustomHighlight = useCallback(
-    async (
-      sessionId: string,
-      payload: {
-        startSec: number;
-        endSec: number;
-        title: string;
-        reason?: string;
-        category?: "funny" | "rage" | "quote" | "chaos" | "moment";
-      }
-    ) => {
-      try {
-        const res = await api.createCustomHighlightApi(sessionId, payload);
-        setDetail((prev) => (prev?.id === sessionId ? res.session : prev));
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sessionId ? { ...s, highlightCount: res.session.highlights.length } : s
-          )
-        );
-        toast.success(`已剪辑高光：「${res.highlight.title}」`);
-        return true;
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "自定义剪辑失败");
-        return false;
-      }
-    },
-    []
-  );
-
-  const deleteHighlight = useCallback(async (sessionId: string, highlightId: string) => {
-    try {
-      const updated = await api.deleteHighlightApi(sessionId, highlightId);
-      setDetail((prev) => (prev?.id === sessionId ? updated : prev));
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.id === sessionId ? { ...s, highlightCount: updated.highlights.length } : s
-        )
-      );
-      toast.success("已删除该高光片段");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除高光失败");
     }
   }, []);
 
@@ -283,7 +293,7 @@ export function useRecap(enabled: boolean) {
         toast.error(err instanceof Error ? err.message : "删除失败");
       }
     },
-    []
+    [setSelectedId]
   );
 
   const importHighlightToSfx = useCallback(async (sessionId: string, highlightId: string) => {
@@ -293,6 +303,51 @@ export function useRecap(enabled: boolean) {
       toast.success(`已存入音效板：「${res.item.title}」，随时可在 TS3 频道播放！`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "导入音效板失败");
+    }
+  }, []);
+
+  const createCustomHighlight = useCallback(
+    async (
+      sessionId: string,
+      payload: {
+        startSec: number;
+        endSec: number;
+        title: string;
+        reason?: string;
+        category?: RecapHighlightCategory;
+        padSec?: number;
+      }
+    ): Promise<RecapSessionDetail["highlights"][number] | null> => {
+      try {
+        const res = await api.createCustomHighlightApi(sessionId, payload);
+        setDetail((prev) => (prev?.id === sessionId ? res.session : prev));
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId ? { ...s, highlightCount: res.session.highlights.length } : s
+          )
+        );
+        toast.success(`已剪辑高光：「${res.highlight.title}」`);
+        return res.highlight;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "自定义剪辑失败");
+        return null;
+      }
+    },
+    []
+  );
+
+  const deleteHighlight = useCallback(async (sessionId: string, highlightId: string) => {
+    try {
+      const updated = await api.deleteHighlightApi(sessionId, highlightId);
+      setDetail((prev) => (prev?.id === sessionId ? updated : prev));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId ? { ...s, highlightCount: updated.highlights.length } : s
+        )
+      );
+      toast.success("已删除该高光片段");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除高光失败");
     }
   }, []);
 

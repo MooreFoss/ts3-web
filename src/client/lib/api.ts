@@ -380,6 +380,7 @@ export async function createCustomHighlightApi(
     title: string;
     reason?: string;
     category?: "funny" | "rage" | "quote" | "chaos" | "moment";
+    padSec?: number;
   }
 ): Promise<{ highlight: RecapSessionDetail["highlights"][number]; session: RecapSessionDetail }> {
   return fetchJSON(

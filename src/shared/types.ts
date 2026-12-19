@@ -310,6 +310,8 @@ export interface RecapUtterance {
   text?: string;
   /** AI 听出的真实情绪/语气标签（可选） */
   emotion?: string;
+  /** 归一化后的 6 维情绪键（前后端统一，避免筛选偏差） */
+  emotionKey?: RecapEmotionKey;
 }
 
 export interface RecapSongMark {
@@ -421,6 +423,8 @@ export interface RecapCachedAudioBatch {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** 本时段剧情小结（保证超长 3 小时录音每一段都能完整进入最终总战报） */
+  batchSummary?: string;
   entries: Array<{
     origStartSec: number;
     origEndSec: number;

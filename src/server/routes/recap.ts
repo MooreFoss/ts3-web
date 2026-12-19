@@ -12,6 +12,7 @@ import { clipHighlightAudio } from "../recap/audio-utils.js";
 import {
   analyzeRecapSession,
   generateDailySummary,
+  isSessionAnalyzing,
   testRecapAiConnection,
 } from "../recap/analyzer.js";
 import { recapRecorder } from "../recap/recorder.js";
@@ -23,7 +24,7 @@ import {
   getSessionHighlightsDir,
   listDailyReports,
   listRecapSessions,
-  saveRecapSession,
+  mutateRecapSession,
 } from "../recap/storage.js";
 
 const startSchema = z.object({
@@ -42,6 +43,7 @@ const customHighlightSchema = z.object({
   title: z.string().min(1).max(40),
   reason: z.string().max(120).optional(),
   category: z.enum(["funny", "rage", "quote", "chaos", "moment"]).optional().default("moment"),
+  padSec: z.coerce.number().min(0).max(5).optional().default(2),
   speakers: z.array(z.string()).optional(),
 });
 
@@ -153,9 +155,7 @@ recapRoutes.get("/sessions/:id", async (c) => {
 /** 手动触发（或重新触发）AI 多模态原声分析 + 高光剪辑（默认断点续传，可选 forceRestart 从头听音） */
 recapRoutes.post("/sessions/:id/analyze", async (c) => {
   const id = c.req.param("id");
-  const session = await getRecapSession(id);
-  if (!session) return c.json({ error: "找不到该录制场次" }, 404);
-  if (session.aiStatus === "analyzing") {
+  if (isSessionAnalyzing(id)) {
     return c.json({ error: "该场次正在分析中，请稍候" }, 409);
   }
 
@@ -167,26 +167,29 @@ recapRoutes.post("/sessions/:id/analyze", async (c) => {
     // 兼容空 body 请求
   }
 
-  session.aiStatus = "analyzing";
-  session.aiProgress = 5;
-  session.aiStage = forceRestart ? "正在清空缓存并重新听音..." : "已提交分析任务...";
-  session.aiError = undefined;
-  await saveRecapSession(session);
+  const updated = await mutateRecapSession(id, (cur) => {
+    cur.aiStatus = "analyzing";
+    cur.aiProgress = 5;
+    cur.aiStage = forceRestart ? "正在清空缓存并重新听音..." : "已提交分析任务...";
+    cur.aiError = undefined;
+  });
+  if (!updated) return c.json({ error: "找不到该录制场次" }, 404);
+
   ts3Manager.broadcast("recap_updated", {
-    sessionId: session.id,
+    sessionId: id,
     aiStatus: "analyzing",
     aiProgress: 5,
-    aiStage: session.aiStage,
+    aiStage: updated.session.aiStage,
   });
 
   analyzeRecapSession(id, { forceRestart }).catch((err) => {
     console.error(`[Recap] 场次 ${id} AI 分析失败:`, err);
   });
 
-  return c.json({ started: true, session }, 202);
+  return c.json({ started: true, session: updated.session }, 202);
 });
 
-/** 手动自定义剪辑一段高光音频（从完整录音按起止秒数精准截取，保留不受 AI 重写覆盖） */
+/** 手动自定义剪辑一段高光音频（完整保留用户选区，串行写盘绝不被 AI 分析进度覆盖） */
 recapRoutes.post(
   "/sessions/:id/highlights/custom",
   zValidator("json", customHighlightSchema),
@@ -203,8 +206,12 @@ recapRoutes.post(
     if (body.endSec <= body.startSec) {
       return c.json({ error: "结束时间必须大于开始时间" }, 400);
     }
-    if (body.endSec - body.startSec > 45) {
-      return c.json({ error: "单段自定义高光最长支持 45 秒" }, 400);
+    if (body.startSec >= session.durationSec) {
+      return c.json({ error: "开始时间超出了录音总时长" }, 400);
+    }
+    const clampedEnd = Math.min(session.durationSec, body.endSec);
+    if (clampedEnd - body.startSec > 45) {
+      return c.json({ error: "单段自定义高光选区最长支持 45 秒" }, 400);
     }
 
     try {
@@ -213,20 +220,20 @@ recapRoutes.post(
       const clipped = await clipHighlightAudio(
         audioPath,
         body.startSec,
-        body.endSec,
+        clampedEnd,
         session.durationSec,
         highlightsDir,
-        hid
+        hid,
+        { padSec: body.padSec, maxDurationSec: 50, preserveSelection: true }
       );
 
-      // 自动推断这段时间内的发言人
       const inferredSpeakers =
         body.speakers && body.speakers.length > 0
           ? body.speakers
           : Array.from(
               new Set(
                 session.utterances
-                  .filter((u) => u.endSec >= body.startSec && u.startSec <= body.endSec)
+                  .filter((u) => u.endSec >= body.startSec && u.startSec <= clampedEnd)
                   .map((u) => u.speaker)
               )
             );
@@ -235,9 +242,7 @@ recapRoutes.post(
       const highlight = {
         id: hid,
         title: body.title.trim(),
-        reason:
-          body.reason?.trim() ||
-          `由 ${user?.username || "成员"} 手动精选剪辑`,
+        reason: body.reason?.trim() || `由 ${user?.username || "成员"} 手动精选剪辑`,
         category: body.category,
         speakers: inferredSpeakers,
         startSec: clipped.startSec,
@@ -249,47 +254,56 @@ recapRoutes.post(
         custom: true,
       };
 
-      session.highlights = [...session.highlights, highlight].sort(
-        (a, b) => a.startSec - b.startSec
-      );
-      session.highlightCount = session.highlights.length;
-      await saveRecapSession(session);
-      ts3Manager.broadcast("recap_updated", { sessionId: session.id });
-      return c.json({ highlight, session }, 201);
+      const saved = await mutateRecapSession(id, (cur) => {
+        cur.highlights = [...cur.highlights, highlight].sort((a, b) => a.startSec - b.startSec);
+        cur.highlightCount = cur.highlights.length;
+      });
+      if (!saved) return c.json({ error: "场次已被删除" }, 404);
+
+      ts3Manager.broadcast("recap_updated", { sessionId: id });
+      return c.json({ highlight, session: saved.session }, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   }
 );
 
-/** 删除单条高光片段及磁盘音频 */
+/** 删除单条高光片段及磁盘音频（串行写盘） */
 recapRoutes.delete("/sessions/:id/highlights/:hid", async (c) => {
-  const session = await getRecapSession(c.req.param("id"));
-  if (!session) return c.json({ error: "场次不存在" }, 404);
+  const id = c.req.param("id");
   const hid = c.req.param("hid");
-  const idx = session.highlights.findIndex((h) => h.id === hid);
-  if (idx === -1) return c.json({ error: "高光片段不存在" }, 404);
+  let removedFile = "";
 
-  const [removed] = session.highlights.splice(idx, 1);
-  session.highlightCount = session.highlights.length;
-  await fs.promises
-    .unlink(getHighlightAudioPath(session.id, removed.audioFile))
-    .catch(() => {});
-  await saveRecapSession(session);
-  ts3Manager.broadcast("recap_updated", { sessionId: session.id });
-  return c.json({ session });
+  const updated = await mutateRecapSession(id, (cur) => {
+    const idx = cur.highlights.findIndex((h) => h.id === hid);
+    if (idx === -1) return false;
+    const [removed] = cur.highlights.splice(idx, 1);
+    removedFile = removed.audioFile;
+    cur.highlightCount = cur.highlights.length;
+    return true;
+  });
+
+  if (!updated) return c.json({ error: "场次不存在" }, 404);
+  if (!updated.result) return c.json({ error: "高光片段不存在" }, 404);
+
+  if (removedFile) {
+    await fs.promises.unlink(getHighlightAudioPath(id, removedFile)).catch(() => {});
+  }
+  ts3Manager.broadcast("recap_updated", { sessionId: id });
+  return c.json({ session: updated.session });
 });
 
-/** 编辑场次标题或切换星标锁定（星标场次永久保留完整录音） */
+/** 编辑场次标题或切换星标锁定（串行写盘） */
 recapRoutes.patch("/sessions/:id", zValidator("json", patchSessionSchema), async (c) => {
-  const session = await getRecapSession(c.req.param("id"));
-  if (!session) return c.json({ error: "找不到该录制场次" }, 404);
+  const id = c.req.param("id");
   const patch = c.req.valid("json");
-  if (patch.title !== undefined) session.title = patch.title.trim();
-  if (patch.starred !== undefined) session.starred = patch.starred;
-  await saveRecapSession(session);
-  ts3Manager.broadcast("recap_updated", { sessionId: session.id });
-  return c.json({ session });
+  const updated = await mutateRecapSession(id, (cur) => {
+    if (patch.title !== undefined) cur.title = patch.title.trim();
+    if (patch.starred !== undefined) cur.starred = patch.starred;
+  });
+  if (!updated) return c.json({ error: "找不到该录制场次" }, 404);
+  ts3Manager.broadcast("recap_updated", { sessionId: id });
+  return c.json({ session: updated.session });
 });
 
 /** 删除录制场次及其完整录音和高光音频 */
@@ -298,6 +312,9 @@ recapRoutes.delete("/sessions/:id", async (c) => {
   const status = await recapRecorder.getStatus();
   if (status.recording && status.sessionId === id) {
     return c.json({ error: "无法删除正在录制中的场次，请先停止录制" }, 400);
+  }
+  if (isSessionAnalyzing(id)) {
+    return c.json({ error: "该场次正在进行 AI 分析，请等待完成后再删除" }, 409);
   }
   const ok = await deleteRecapSession(id);
   if (!ok) return c.json({ error: "场次不存在" }, 404);
@@ -343,10 +360,12 @@ recapRoutes.post("/sessions/:id/highlights/:hid/to-sfx", async (c) => {
       artist: hl.speakers.length > 0 ? `${hl.speakers.join("/")} · ${session.dayKey}` : `开黑高光 · ${session.dayKey}`,
       category: "sfx",
     });
-    hl.importedSfxId = item.id;
-    await saveRecapSession(session);
+    const saved = await mutateRecapSession(session.id, (cur) => {
+      const target = cur.highlights.find((h) => h.id === hl.id);
+      if (target) target.importedSfxId = item.id;
+    });
     ts3Manager.broadcast("recap_updated", { sessionId: session.id });
-    return c.json({ item, session });
+    return c.json({ item, session: saved?.session || session });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
   }

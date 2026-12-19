@@ -25,6 +25,8 @@ const EMPTY_INDEX: RecapIndexSchema = {
 
 let indexCache: RecapIndexSchema | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
+/** 按 sessionId 串行化的读写互斥链，防止 AI 进度写盘与用户星标/重命名/手剪高光相互覆盖 */
+const sessionLocks = new Map<string, Promise<unknown>>();
 
 /** 原子写 JSON 文件，防止并发或异常退出造成半写入损坏 */
 async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
@@ -82,14 +84,29 @@ async function loadIndex(): Promise<RecapIndexSchema> {
         sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
         dailyReports: raw.dailyReports && typeof raw.dailyReports === "object" ? raw.dailyReports : {},
       };
-      // 启动恢复：若上次进程退出时遗留 analyzing 状态，回退为 error 以便用户重试
+      // 启动恢复：若上次进程退出时遗留 analyzing 状态，同步修正 index.json 与对应 meta.json（避免重启后 409 卡死）
       let dirty = false;
       for (const s of indexCache.sessions) {
         if (s.aiStatus === "analyzing") {
+          const msg = "服务重启导致上次分析中断，已保留断点缓存，可点击继续分析";
           s.aiStatus = "error";
           s.aiStage = undefined;
-          s.aiError = "服务重启导致上次分析中断，请重新点击生成";
+          s.aiError = msg;
           dirty = true;
+          const metaPath = getSessionMetaPath(s.id);
+          if (fs.existsSync(metaPath)) {
+            try {
+              const meta = JSON.parse(await fs.promises.readFile(metaPath, "utf-8")) as RecapSessionDetail;
+              if (meta.aiStatus === "analyzing") {
+                meta.aiStatus = "error";
+                meta.aiStage = undefined;
+                meta.aiError = msg;
+                await writeJsonAtomic(metaPath, meta);
+              }
+            } catch {
+              // 忽略单个文件损坏
+            }
+          }
         }
       }
       if (dirty) {
@@ -188,6 +205,49 @@ export async function saveRecapSession(detail: RecapSessionDetail): Promise<Reca
   });
 
   return detail;
+}
+
+/**
+ * 按场次串行读取最新 meta.json → 执行局部变更 → 原子写回：
+ * 彻底杜绝 AI 分析进度写盘覆盖用户并发执行的星标、重命名、手剪高光与导入音效板操作。
+ */
+export async function mutateRecapSession<T = RecapSessionDetail>(
+  sessionId: string,
+  mutator: (current: RecapSessionDetail) => T | Promise<T>
+): Promise<{ session: RecapSessionDetail; result: T } | null> {
+  const prev = sessionLocks.get(sessionId) || Promise.resolve();
+  let resolveOut!: (val: { session: RecapSessionDetail; result: T } | null) => void;
+  let rejectOut!: (err: unknown) => void;
+  const outPromise = new Promise<{ session: RecapSessionDetail; result: T } | null>((res, rej) => {
+    resolveOut = res;
+    rejectOut = rej;
+  });
+
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const current = await getRecapSession(sessionId);
+        if (!current) {
+          resolveOut(null);
+          return;
+        }
+        const result = await mutator(current);
+        await saveRecapSession(current);
+        resolveOut({ session: current, result });
+      } catch (err) {
+        rejectOut(err);
+      }
+    });
+
+  sessionLocks.set(sessionId, next);
+  next.finally(() => {
+    if (sessionLocks.get(sessionId) === next) {
+      sessionLocks.delete(sessionId);
+    }
+  });
+
+  return outPromise;
 }
 
 export async function deleteRecapSession(sessionId: string): Promise<boolean> {
