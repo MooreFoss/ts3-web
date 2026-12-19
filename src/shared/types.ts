@@ -265,14 +265,24 @@ export interface RecapLiveStatus {
   aiSummaryModel: string;
   /** 本场是否开启随录随处理（每满 8 分钟纯人声自动后台流式听音） */
   liveAiEnabled?: boolean;
+  /** 录制中用户是否已手动暂停派发新的后台听音批次（保留已完成缓存与录音） */
+  liveAiPaused?: boolean;
   /** 录制中已在后台完成听音的批次数 */
   liveProcessedBatches?: number;
   /** 录制中正在后台听音中的批次数 */
   liveInFlightBatches?: number;
+  /** 录制中听音失败待停录后补跑的批次数 */
+  liveFailedBatches?: number;
   /** 当前尚未达到单批时长、正在累积中的有效人声秒数 */
   liveQueuedSpeechSec?: number;
   /** 单批触发听音的目标纯人声秒数（默认 480s） */
   liveBatchTargetSec?: number;
+  /** 录制中已完成的轻量分段剧情草稿（零额外 Token，供实时展开预览） */
+  liveDraftSummaries?: Array<{
+    batchIndex: number;
+    timeRange: string;
+    summary: string;
+  }>;
   /** 录制中后台听音最近一次非致命异常（不影响录制，停录后仍可自动补跑） */
   liveAiLastError?: string | null;
   error?: string | null;
@@ -400,6 +410,10 @@ export interface RecapTokenUsage {
   totalTokens: number;
   audioBatches: number;
   effectiveAudioSec: number;
+  /** 本次实际复用的缓存批次数 */
+  reusedBatches?: number;
+  /** 本次分析实际新消耗的 Token（区别于历史缓存复用） */
+  newTokens?: number;
 }
 
 export interface RecapStoryChapter {
@@ -440,14 +454,38 @@ export interface RecapAiReport {
   generatedAt: number;
 }
 
+export interface RecapBatchPlanSnapshot {
+  batchIndex: number;
+  durationSec: number;
+  windowStartSec: number;
+  windowEndSec: number;
+  utteranceCount: number;
+  fingerprint: string;
+  segments: Array<{
+    compactStartSec: number;
+    compactEndSec: number;
+    origStartSec: number;
+    origEndSec: number;
+    speakers: string[];
+    peakDb: number;
+    isClipping: boolean;
+    isOverlap: boolean;
+    utteranceIds: string[];
+  }>;
+}
+
 /** 断点续传缓存：每批原声理解完成后立即持久化，异常重试绝不重复消耗音频 Token */
 export interface RecapCachedAudioBatch {
   batchIndex: number;
   durationSec: number;
+  /** 本批原片起止时间与唯一区间指纹（精确校验复用一致性） */
+  windowStartSec?: number;
+  windowEndSec?: number;
+  fingerprint?: string;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
-  /** 本时段剧情小结（保证超长 3 小时录音每一段都能完整进入最终总战报） */
+  /** 本时段剧情小结（保证超长录音每一段都能完整进入最终总战报） */
   batchSummary?: string;
   entries: Array<{
     origStartSec: number;
@@ -472,7 +510,11 @@ export interface RecapAiBatchCache {
   /** 生成该缓存时的单批纯人声上限秒数（兼容旧 150s 缓存与新 480s 缓存） */
   maxBatchSec?: number;
   totalBatches: number;
+  /** 随录阶段已提交的不可变批次计划，停录后只规划尾部，彻底杜绝前序批次偏移 */
+  committedPlans?: RecapBatchPlanSnapshot[];
   completed: Record<string, RecapCachedAudioBatch>;
+  /** 记录明确失败的批次错误说明，方便局部重试 */
+  failedBatches?: Record<string, string>;
   updatedAt: number;
 }
 

@@ -348,6 +348,21 @@ export async function stopRecapRecording(): Promise<{
   return fetchJSON("/api/recap/stop", { method: "POST" });
 }
 
+export async function toggleRecapLiveAiPauseApi(paused: boolean): Promise<RecapLiveStatus> {
+  const data = await fetchJSON<{ status: RecapLiveStatus }>("/api/recap/live-ai/pause", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paused }),
+  });
+  return data.status;
+}
+
+export async function cancelRecapAnalyzeApi(id: string): Promise<{ cancelled: boolean }> {
+  return fetchJSON(`/api/recap/sessions/${encodeURIComponent(id)}/analyze/cancel`, {
+    method: "POST",
+  });
+}
+
 export async function fetchRecapSessions(): Promise<{
   sessions: RecapSessionListItem[];
   dailyReports: DailyRecapReport[];

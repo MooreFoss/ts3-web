@@ -2,10 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   DailyRecapReport,
+  RecapAiBatchCache,
+  RecapInteractionPair,
   RecapSessionDetail,
   RecapSessionListItem,
+  RecapSpeakerStat,
+  RecapTimelinePoint,
+  RecapUtterance,
 } from "../../shared/types.js";
 import { baseConfig, getRuntimeSettings } from "../config.js";
+import { encodePcmToArchiveAudio, RECORDER_BYTES_PER_SEC } from "./audio-utils.js";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 export const RECAP_DIR = path.join(DATA_DIR, "recap");
@@ -29,7 +35,7 @@ let writeQueue: Promise<void> = Promise.resolve();
 const sessionLocks = new Map<string, Promise<unknown>>();
 
 /** 原子写 JSON 文件，防止并发或异常退出造成半写入损坏 */
-async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   await fs.promises.writeFile(tmpPath, JSON.stringify(data, null, 2), "utf-8");
@@ -60,6 +66,29 @@ export function getSessionDir(sessionId: string): string {
 
 export function getSessionMetaPath(sessionId: string): string {
   return path.join(getSessionDir(sessionId), "meta.json");
+}
+
+export function getSessionLiveCheckpointPath(sessionId: string): string {
+  return path.join(getSessionDir(sessionId), "recording-checkpoint.json");
+}
+
+export function getSessionLiveCachePath(sessionId: string): string {
+  return path.join(getSessionDir(sessionId), "live-batches.json");
+}
+
+export interface LiveRecordingCheckpoint {
+  sessionId: string;
+  dayKey: string;
+  channelId: string;
+  channelName: string;
+  startedBy: string;
+  startedAt: number;
+  updatedAt: number;
+  durationSec: number;
+  speakerStats: RecapSpeakerStat[];
+  interactions: RecapInteractionPair[];
+  timeline: RecapTimelinePoint[];
+  utterances: RecapUtterance[];
 }
 
 export function getSessionHighlightsDir(sessionId: string): string {
@@ -296,4 +325,124 @@ export async function cleanupExpiredRecapAudio(): Promise<number> {
     console.log(`[Recap] 已自动清理 ${cleaned} 个超过 ${retentionDays} 天的未星标完整录音`);
   }
   return cleaned;
+}
+
+/**
+ * 启动崩溃恢复：扫描未正常停录的场次目录（存在 recording-checkpoint.json + recording.pcm 且尚无 meta.json），
+ * 自动按 PCM 实际长度封装存档并 100% 继承 live-batches.json 中已完成付费听音的随录批次，彻底避免重启丢数据！
+ */
+export async function recoverInterruptedRecordings(): Promise<number> {
+  if (!fs.existsSync(RECAP_SESSIONS_DIR)) return 0;
+  const entries = await fs.promises.readdir(RECAP_SESSIONS_DIR, { withFileTypes: true }).catch(() => []);
+  let recovered = 0;
+
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const sessionId = ent.name;
+    const dir = path.join(RECAP_SESSIONS_DIR, sessionId);
+    const metaPath = path.join(dir, "meta.json");
+    const cpPath = path.join(dir, "recording-checkpoint.json");
+    const pcmPath = path.join(dir, "recording.pcm");
+    const liveCachePath = path.join(dir, "live-batches.json");
+
+    if (fs.existsSync(metaPath) || !fs.existsSync(cpPath)) continue;
+
+    try {
+      const cp = JSON.parse(await fs.promises.readFile(cpPath, "utf-8")) as LiveRecordingCheckpoint;
+      const pcmStat = fs.existsSync(pcmPath) ? await fs.promises.stat(pcmPath).catch(() => null) : null;
+      if (!pcmStat || pcmStat.size < 1600) {
+        await fs.promises.unlink(cpPath).catch(() => {});
+        await fs.promises.unlink(pcmPath).catch(() => {});
+        await fs.promises.unlink(liveCachePath).catch(() => {});
+        continue;
+      }
+
+      const pcmDurationSec = Math.max(1, Number((pcmStat.size / RECORDER_BYTES_PER_SEC).toFixed(1)));
+      const archived = await encodePcmToArchiveAudio(pcmPath, dir, "full");
+
+      let liveCache: RecapAiBatchCache | undefined;
+      if (fs.existsSync(liveCachePath)) {
+        try {
+          liveCache = JSON.parse(await fs.promises.readFile(liveCachePath, "utf-8")) as RecapAiBatchCache;
+        } catch {
+          // 忽略损坏的随录缓存
+        }
+      }
+
+      // 裁掉超出实际 PCM 时长的说话段与时间线点
+      const utterances = (cp.utterances || [])
+        .filter((u) => u.startSec < pcmDurationSec)
+        .map((u) => ({
+          ...u,
+          endSec: Math.min(pcmDurationSec, u.endSec),
+          durationSec: Number(Math.max(0.1, Math.min(pcmDurationSec, u.endSec) - u.startSec).toFixed(2)),
+        }));
+      let effectiveSpeechSec = 0;
+      let prevEnd = -1;
+      for (const u of [...utterances].sort((a, b) => a.startSec - b.startSec)) {
+        const s = Math.max(u.startSec, prevEnd);
+        if (u.endSec > s) {
+          effectiveSpeechSec += u.endSec - s;
+          prevEnd = u.endSec;
+        }
+      }
+      effectiveSpeechSec = Number(effectiveSpeechSec.toFixed(1));
+
+      const startClock = new Date(cp.startedAt).toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      const cachedCount = liveCache ? Object.keys(liveCache.completed || {}).length : 0;
+
+      const detail: RecapSessionDetail = {
+        id: cp.sessionId || sessionId,
+        dayKey: cp.dayKey || computeGamingDayKey(cp.startedAt || Date.now()),
+        title: `${cp.channelName || "语音房"} · ${startClock}（中断自动恢复）`,
+        channelId: cp.channelId || "",
+        channelName: cp.channelName || "语音房",
+        startedBy: cp.startedBy || "系统恢复",
+        startedAt: cp.startedAt || Date.now(),
+        endedAt: cp.updatedAt || Date.now(),
+        durationSec: pcmDurationSec,
+        effectiveSpeechSec,
+        speakerCount: (cp.speakerStats || []).length,
+        speakers: (cp.speakerStats || []).map((s) => s.speaker),
+        utteranceCount: utterances.length,
+        highlightCount: 0,
+        audioFile: archived.filename,
+        audioMimeType: archived.mimeType,
+        audioSize: archived.size,
+        audioAvailable: true,
+        starred: false,
+        aiStatus: "idle",
+        aiProgress: 0,
+        aiStage:
+          cachedCount > 0
+            ? `录制意外中断已自动抢救保存（已保留 ${cachedCount} 批随录缓存），可点击继续生成战报`
+            : "录制意外中断已自动抢救保存，可随时点击生成 AI 战报",
+        aiBatchCache: liveCache,
+        speakerStats: cp.speakerStats || [],
+        timeline: (cp.timeline || []).filter((t) => t.offsetSec <= pcmDurationSec),
+        interactions: cp.interactions || [],
+        utterances,
+        songMarks: [],
+        highlights: [],
+      };
+
+      // 先落盘 meta.json + index.json，成功后再清理临时 PCM 与检查点
+      await saveRecapSession(detail);
+      await fs.promises.unlink(pcmPath).catch(() => {});
+      await fs.promises.unlink(cpPath).catch(() => {});
+      await fs.promises.unlink(liveCachePath).catch(() => {});
+      recovered += 1;
+      console.log(
+        `[Recap] 已自动恢复中断录制场次 ${detail.id} | ${pcmDurationSec}s | 保留随录缓存 ${cachedCount} 批`
+      );
+    } catch (err) {
+      console.warn(`[Recap] 恢复中断录制场次 ${sessionId} 失败:`, err);
+    }
+  }
+
+  return recovered;
 }

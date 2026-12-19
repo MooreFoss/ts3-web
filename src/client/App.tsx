@@ -428,6 +428,8 @@ export default function App() {
                   onSelectSession={recap.setSelectedId}
                   onStartRecording={recap.startRecording}
                   onStopRecording={recap.stopRecording}
+                  onToggleLiveAiPause={recap.toggleLiveAiPause}
+                  onCancelAnalyze={recap.cancelAnalyze}
                   onTriggerAnalyze={recap.triggerAnalyze}
                   onToggleStar={recap.toggleStar}
                   onRenameSession={recap.renameSession}

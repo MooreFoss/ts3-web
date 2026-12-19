@@ -32,18 +32,28 @@ import { ts3Manager } from "../ts3.js";
 import { musicManager } from "../music/manager.js";
 import { listHistory } from "../music/history.js";
 import {
+  encodeCompactBatchSlice,
   encodePcmToArchiveAudio,
-  extractCompactBatchFromPcmFile,
   getAudioBatchMaxSec,
-  planCompactAudioBatches,
+  planTailCompactAudioBatches,
+  readCompactBatchPcmFromFile,
   RECORDER_SAMPLE_RATE,
+  type CompactAudioBatchPlan,
 } from "./audio-utils.js";
-import { analyzeCompactAudioBatch, analyzeRecapSession } from "./analyzer.js";
+import {
+  analyzeCompactAudioBatch,
+  analyzeRecapSession,
+  buildPrevBatchContext,
+} from "./analyzer.js";
 import {
   computeGamingDayKey,
   getSessionDir,
+  getSessionLiveCachePath,
+  getSessionLiveCheckpointPath,
   RECAP_BOT_IDENTITY_FILE,
   saveRecapSession,
+  writeJsonAtomic,
+  type LiveRecordingCheckpoint,
 } from "./storage.js";
 
 /** 20ms @ 16kHz = 320 samples */
@@ -137,20 +147,36 @@ interface ActiveRecording {
   mixTimer: ReturnType<typeof setInterval> | null;
   idleTimer: ReturnType<typeof setInterval> | null;
   liveAiTimer: ReturnType<typeof setInterval> | null;
-  /** 随录随处理：每累积满单批纯人声（默认 8 分钟）即后台流式听音，停录秒出战报 */
+  checkpointTimer: ReturnType<typeof setInterval> | null;
+  pcmWriteFailed: string | null;
+  /** 随录随处理：每累积满单批纯人声（默认 8 分钟）即后台流式听音，停录自动收尾 */
   liveAiEnabled: boolean;
+  liveAiPaused: boolean;
   liveAiBaseUrl: string;
   liveAiApiKey: string;
   liveAiModel: string;
   liveBatchTargetSec: number;
+  /** 已随录提交的不可变批次计划（停录后只规划未提交尾部，彻底杜绝错批） */
+  liveCommittedPlans: CompactAudioBatchPlan[];
   liveCompletedBatches: Map<number, RecapCachedAudioBatch>;
   liveInFlightBatches: Map<number, Promise<RecapCachedAudioBatch | null>>;
+  liveFailedBatches: Map<number, string>;
   liveDispatchedIndices: Set<number>;
+  /** 仅包裹纯 PCM 文件读取阶段，不让 FFmpeg 压缩阻塞 stop() */
   livePcmReadPromises: Set<Promise<unknown>>;
   liveQueuedSpeechSec: number;
   liveAiLastError: string | null;
   statusBroadcastAt: number;
   closed: boolean;
+}
+
+function formatLiveClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
 function linearToDb(amp: number): number {
@@ -254,16 +280,30 @@ class RecapRecorderManager {
         aiAudioModel: settings.recapAiAudioModel,
         aiSummaryModel: settings.recapAiSummaryModel,
         liveAiEnabled: aiConfigured,
+        liveAiPaused: false,
         liveProcessedBatches: 0,
         liveInFlightBatches: 0,
+        liveFailedBatches: 0,
         liveQueuedSpeechSec: 0,
         liveBatchTargetSec: getAudioBatchMaxSec(),
+        liveDraftSummaries: [],
         liveAiLastError: null,
         error: this.lastError,
       };
     }
 
     const elapsedSec = Math.floor((Date.now() - this.active.startedAt) / 1000);
+    const liveDraftSummaries = Array.from(this.active.liveCompletedBatches.values())
+      .filter((b) => Boolean(b.batchSummary))
+      .sort((a, b) => a.batchIndex - b.batchIndex)
+      .map((b) => ({
+        batchIndex: b.batchIndex,
+        timeRange: `${formatLiveClock(b.windowStartSec ?? 0)} - ${formatLiveClock(
+          b.windowEndSec ?? b.windowStartSec ?? 0
+        )}`,
+        summary: b.batchSummary || "",
+      }));
+
     return {
       recording: true,
       starting: false,
@@ -283,12 +323,15 @@ class RecapRecorderManager {
       aiAudioModel: settings.recapAiAudioModel,
       aiSummaryModel: settings.recapAiSummaryModel,
       liveAiEnabled: this.active.liveAiEnabled,
+      liveAiPaused: this.active.liveAiPaused,
       liveProcessedBatches: this.active.liveCompletedBatches.size,
       liveInFlightBatches: this.active.liveInFlightBatches.size,
+      liveFailedBatches: this.active.liveFailedBatches.size,
       liveQueuedSpeechSec: Number(this.active.liveQueuedSpeechSec.toFixed(1)),
       liveBatchTargetSec: this.active.liveBatchTargetSec,
+      liveDraftSummaries,
       liveAiLastError: this.active.liveAiLastError,
-      error: null,
+      error: this.active.pcmWriteFailed,
     };
   }
 
@@ -369,10 +412,16 @@ class RecapRecorderManager {
       const ch = client.view.channel(asChannelID(BigInt(actualChannelId)));
       const channelName = ch?.name || `频道 #${actualChannelId}`;
 
-      // 进频道做一次简短透明提示（隐私友好）
+      const aiConfigured = Boolean(settings.recapAiBaseUrl && settings.recapAiApiKey);
+      const liveAiEnabled = aiConfigured && options.liveAi !== false;
+      const liveBatchTargetSec = getAudioBatchMaxSec();
+
+      // 进频道做一次简短透明提示（隐私友好，明确是否开启实时 AI 听音）
       await sendChannelMessage(
         client,
-        "🎙 本场开黑记录已开启（仅用于网页开黑日报与高光回放）"
+        liveAiEnabled
+          ? "🎙 本场开黑记录已开启（本地录音 + 实时 AI 听音，生成网页开黑日报）"
+          : "🎙 本场开黑记录已开启（仅本地录音，稍后可手动生成网页开黑日报）"
       ).catch(() => {});
 
       const startedAt = Date.now();
@@ -383,10 +432,6 @@ class RecapRecorderManager {
 
       const pcmPath = path.join(sessionDir, "recording.pcm");
       pcmStream = fs.createWriteStream(pcmPath);
-
-      const aiConfigured = Boolean(settings.recapAiBaseUrl && settings.recapAiApiKey);
-      const liveAiEnabled = aiConfigured && options.liveAi !== false;
-      const liveBatchTargetSec = getAudioBatchMaxSec();
 
       const rec: ActiveRecording = {
         sessionId,
@@ -419,13 +464,18 @@ class RecapRecorderManager {
         mixTimer: null,
         idleTimer: null,
         liveAiTimer: null,
+        checkpointTimer: null,
+        pcmWriteFailed: null,
         liveAiEnabled,
+        liveAiPaused: false,
         liveAiBaseUrl: settings.recapAiBaseUrl || "",
         liveAiApiKey: settings.recapAiApiKey || "",
         liveAiModel: settings.recapAiAudioModel || "gpt-6.3-astra",
         liveBatchTargetSec,
+        liveCommittedPlans: [],
         liveCompletedBatches: new Map(),
         liveInFlightBatches: new Map(),
+        liveFailedBatches: new Map(),
         liveDispatchedIndices: new Set(),
         livePcmReadPromises: new Set(),
         liveQueuedSpeechSec: 0,
@@ -434,10 +484,18 @@ class RecapRecorderManager {
         closed: false,
       };
 
+      pcmStream.on("error", (streamErr) => {
+        const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+        rec.pcmWriteFailed = `录音写盘异常: ${msg}`;
+        console.error(`[Recap] PCM 写入失败 (${sessionId}):`, streamErr);
+        this.broadcastStatus().catch(() => {});
+      });
+
       this.active = rec;
       this.bindRecorderEvents(rec);
       this.startMixingLoop(rec);
       this.startIdleWatchdog(rec);
+      this.startCheckpointLoop(rec);
       if (rec.liveAiEnabled) {
         this.startLiveBatchScheduler(rec);
       }
@@ -784,86 +842,260 @@ class RecapRecorderManager {
     };
   }
 
-  /** 随录随处理调度器：每 8 秒检查是否有新的已封口纯人声批次（默认 480s），立即后台流式听音 */
+  /** 录制中动态暂停/恢复新的后台听音批次派发（不影响录音与已发出的在途/已完成批次） */
+  async setLiveAiPaused(paused: boolean): Promise<RecapLiveStatus> {
+    if (!this.active) {
+      throw new Error("当前没有正在进行的录制");
+    }
+    if (!this.active.liveAiEnabled) {
+      throw new Error("本场录制未开启边录边分析模式");
+    }
+    this.active.liveAiPaused = paused;
+    await this.broadcastStatus();
+    return this.getStatus();
+  }
+
+  /** 将随录已提交计划与已完成批次原子写入 live-batches.json，防止服务重启丢掉已付费成果 */
+  private async persistLiveCacheSnapshot(rec: ActiveRecording): Promise<void> {
+    const completedObj: Record<string, RecapCachedAudioBatch> = {};
+    for (const [idx, b] of rec.liveCompletedBatches.entries()) {
+      completedObj[String(idx)] = b;
+    }
+    const failedObj: Record<string, string> = {};
+    for (const [idx, msg] of rec.liveFailedBatches.entries()) {
+      failedObj[String(idx)] = msg;
+    }
+    await writeJsonAtomic(getSessionLiveCachePath(rec.sessionId), {
+      audioModel: rec.liveAiModel,
+      maxBatchSec: rec.liveBatchTargetSec,
+      totalBatches: 0,
+      committedPlans: rec.liveCommittedPlans,
+      completed: completedObj,
+      failedBatches: Object.keys(failedObj).length > 0 ? failedObj : undefined,
+      updatedAt: Date.now(),
+    });
+  }
+
+  /** 构造当前录制快照用于崩溃自动恢复 */
+  private buildCurrentAcousticSnapshot(rec: ActiveRecording) {
+    const durationSec = Math.max(1, Number(((rec.totalTicks * TICK_MS) / 1000).toFixed(1)));
+    const totalSpeechTicks = Array.from(rec.speakers.values()).reduce(
+      (sum, s) => sum + s.activeTicks,
+      0
+    );
+    const speakerStats: RecapSpeakerStat[] = Array.from(rec.speakers.values())
+      .map((s) => {
+        const speakingSec = Number(((s.activeTicks * TICK_MS) / 1000).toFixed(1));
+        return {
+          speaker: s.speaker,
+          uid: s.uid,
+          speakingSec,
+          speakingRatio:
+            totalSpeechTicks > 0 ? Number(((s.activeTicks / totalSpeechTicks) * 100).toFixed(1)) : 0,
+          utteranceCount: s.utteranceCount,
+          avgDb: linearToDb(Math.sqrt(s.energySum / Math.max(1, s.sampleCount))),
+          peakDb: linearToDb(s.peakAbs),
+          clippingCount: s.clippingCount,
+          overlapCount: Math.round((s.overlapTicks * TICK_MS) / 200),
+        };
+      })
+      .filter((s) => s.speakingSec >= 0.3)
+      .sort((a, b) => b.speakingSec - a.speakingSec);
+
+    const maxBucket = Math.floor(durationSec / TIMELINE_BUCKET_SEC);
+    const timeline: RecapTimelinePoint[] = [];
+    for (let i = 0; i <= maxBucket; i++) {
+      const b = rec.timelineBuckets.get(i);
+      const offsetSec = i * TIMELINE_BUCKET_SEC;
+      timeline.push({
+        offsetSec,
+        timestamp: rec.startedAt + offsetSec * 1000,
+        avgDb: b ? linearToDb(Math.sqrt(b.energySum / Math.max(1, b.sampleCount))) : -90,
+        peakDb: b ? linearToDb(b.peakAbs) : -90,
+        activeCount: b ? b.maxActiveCount : 0,
+        speakers: b ? Array.from(b.speakers) : [],
+        isHotspot: false,
+      });
+    }
+
+    const interactions: RecapInteractionPair[] = Array.from(rec.interactions.values())
+      .map((p) => ({
+        from: p.from,
+        to: p.to,
+        replyCount: p.replyCount,
+        avgGapMs: Math.round(p.totalGapMs / Math.max(1, p.replyCount)),
+      }))
+      .sort((a, b) => b.replyCount - a.replyCount)
+      .slice(0, 12);
+
+    return { durationSec, speakerStats, timeline, interactions };
+  }
+
+  /** 每 45 秒原子保存一次录制元数据检查点，配合 live-batches.json 实现异常崩溃 0 浪费恢复 */
+  private startCheckpointLoop(rec: ActiveRecording) {
+    const saveCp = async () => {
+      if (rec.closed) return;
+      try {
+        const snap = this.buildCurrentAcousticSnapshot(rec);
+        const cp: LiveRecordingCheckpoint = {
+          sessionId: rec.sessionId,
+          dayKey: rec.dayKey,
+          channelId: rec.channelId,
+          channelName: rec.channelName,
+          startedBy: rec.startedBy,
+          startedAt: rec.startedAt,
+          updatedAt: Date.now(),
+          durationSec: snap.durationSec,
+          speakerStats: snap.speakerStats,
+          interactions: snap.interactions,
+          timeline: snap.timeline,
+          utterances: [...rec.utterances],
+        };
+        await writeJsonAtomic(getSessionLiveCheckpointPath(rec.sessionId), cp);
+      } catch (err) {
+        console.warn(`[Recap] 写入录制检查点失败 (${rec.sessionId}):`, err);
+      }
+    };
+    saveCp().catch(() => {});
+    rec.checkpointTimer = setInterval(() => {
+      saveCp().catch(() => {});
+    }, 45_000);
+    rec.checkpointTimer.unref?.();
+  }
+
+  /**
+   * 随录随处理调度器：每 8 秒检查是否存在严格安全封口的新批次：
+   * - 同时把仍在说话与跨越当前地平线的已封口说话段都纳入安全边界，杜绝前序批次漂移；
+   * - 已派发批次锁死在 liveCommittedPlans 中永不变更，停录后只规划未提交尾部；
+   * - 读取 PCM 严格检查完整落盘（绝不静默截短），与 MP3 编码解耦不阻塞停录；
+   * - 派发时自动注入上一批只读「前情提要」，每批完成立即原子落盘 live-batches.json。
+   */
   private startLiveBatchScheduler(rec: ActiveRecording) {
     const LIVE_AI_CONCURRENCY = 2;
-    const scan = () => {
-      if (rec.closed || !rec.liveAiEnabled) return;
-      const currentSec = (rec.totalTicks * TICK_MS) / 1000;
-      let minActiveStartSec = currentSec;
-      for (const utt of rec.activeUtterances.values()) {
-        const s = (utt.startTick * TICK_MS) / 1000;
-        if (s < minActiveStartSec) minActiveStartSec = s;
-      }
-      // 留足 2.0s 安全边界（覆盖 +0.25s 尾留白 + 1.2s 合并间隔 + 写盘缓冲），确保封口批次与停录后 100% 一致
-      const sealedBeforeSec = Math.max(0, minActiveStartSec - 2.0);
-      const sealedUtterances = rec.utterances.filter((u) => u.endSec <= sealedBeforeSec);
-      const plans =
-        sealedUtterances.length > 0
-          ? planCompactAudioBatches(sealedBeforeSec, sealedUtterances, rec.liveBatchTargetSec)
-          : [];
+    let scanning = false;
 
-      // 估算当前正在累积（未封口）那一批的纯人声秒数供前端展示蓄力进度
-      const tailPlan = plans.length > 0 ? plans[plans.length - 1] : null;
-      const unsealedExtra = rec.utterances
-        .filter((u) => u.endSec > sealedBeforeSec)
-        .reduce((sum, u) => sum + u.durationSec, 0);
-      rec.liveQueuedSpeechSec = Math.min(
-        rec.liveBatchTargetSec,
-        (tailPlan ? tailPlan.durationSec : 0) + unsealedExtra
-      );
-
-      // plans[0 .. plans.length - 2] 为已完全封口、永不会再变更的历史满批次
-      const sealedPlans = plans.length > 1 ? plans.slice(0, plans.length - 1) : [];
-      for (const plan of sealedPlans) {
-        if (rec.liveDispatchedIndices.has(plan.batchIndex)) continue;
-        if (rec.liveInFlightBatches.size >= LIVE_AI_CONCURRENCY) break;
-
-        rec.liveDispatchedIndices.add(plan.batchIndex);
-        const taskPromise: Promise<RecapCachedAudioBatch | null> = (async () => {
-          try {
-            const readPromise = extractCompactBatchFromPcmFile(rec.pcmPath, plan);
-            rec.livePcmReadPromises.add(readPromise);
-            const batch = await readPromise.finally(() => {
-              rec.livePcmReadPromises.delete(readPromise);
-            });
-            if (batch.durationSec < 0.3) return null;
-
-            console.log(
-              `[Recap] 随录随处理已派发第 ${plan.batchIndex + 1} 批 | ${batch.durationSec}s (${batch.format.toUpperCase()} ${(batch.audioBuffer.length / 1024).toFixed(0)}KB)`
-            );
-            const completed = await analyzeCompactAudioBatch({
-              baseUrl: rec.liveAiBaseUrl,
-              apiKey: rec.liveAiApiKey,
-              model: rec.liveAiModel,
-              batch,
-              timeoutMs: 480_000,
-            });
-            rec.liveCompletedBatches.set(plan.batchIndex, completed);
-            rec.liveAiLastError = null;
-            console.log(
-              `[Recap] 随录随处理完成第 ${plan.batchIndex + 1} 批 | ${completed.entries.length} 句 | Tokens: ${completed.totalTokens}`
-            );
-            return completed;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            rec.liveAiLastError = msg;
-            console.warn(`[Recap] 随录随处理第 ${plan.batchIndex + 1} 批失败（停录后自动补跑）:`, msg);
-            return null;
-          } finally {
-            rec.liveInFlightBatches.delete(plan.batchIndex);
-            if (!rec.closed) {
-              this.broadcastStatus().catch(() => {});
-            }
+    const scan = async () => {
+      if (rec.closed || !rec.liveAiEnabled || scanning || rec.pcmWriteFailed) return;
+      scanning = true;
+      try {
+        const currentSec = (rec.totalTicks * TICK_MS) / 1000;
+        let minFrontierSec = currentSec;
+        for (const utt of rec.activeUtterances.values()) {
+          const s = (utt.startTick * TICK_MS) / 1000;
+          if (s < minFrontierSec) minFrontierSec = s;
+        }
+        // 关键修复：若存在已封口但 endSec 跨越 currentSec - 2.0 的长发言，用其 startSec 同样收紧安全边界
+        const provisionalHorizon = Math.max(0, minFrontierSec - 2.0);
+        let sealedBeforeSec = provisionalHorizon;
+        for (const u of rec.utterances) {
+          if (u.endSec > provisionalHorizon && u.startSec - 2.0 < sealedBeforeSec) {
+            sealedBeforeSec = Math.max(0, u.startSec - 2.0);
           }
-        })();
+        }
 
-        rec.liveInFlightBatches.set(plan.batchIndex, taskPromise);
-        this.broadcastStatus().catch(() => {});
+        const safeUtterances = rec.utterances.filter((u) => u.endSec <= sealedBeforeSec);
+        const allPlans = planTailCompactAudioBatches(
+          sealedBeforeSec,
+          safeUtterances,
+          rec.liveCommittedPlans,
+          rec.liveBatchTargetSec
+        );
+
+        // 与实际规划保持一致的「下一批紧凑音频蓄力进度」
+        const uncommittedPlans = allPlans.slice(rec.liveCommittedPlans.length);
+        const nextPreviewPlan = uncommittedPlans[uncommittedPlans.length - 1] || null;
+        rec.liveQueuedSpeechSec = Math.min(
+          rec.liveBatchTargetSec,
+          nextPreviewPlan ? nextPreviewPlan.durationSec : 0
+        );
+
+        if (rec.liveAiPaused) return;
+
+        // 仅当未提交队列已产生 ≥2 批（即第一批已被后续新发言严格封口），或单批已 ≥85% 容量且频道已安静 ≥20 秒时派发
+        const readyPlans =
+          uncommittedPlans.length > 1
+            ? uncommittedPlans.slice(0, uncommittedPlans.length - 1)
+            : uncommittedPlans.length === 1 &&
+              uncommittedPlans[0].durationSec >= rec.liveBatchTargetSec * 0.85 &&
+              currentSec - uncommittedPlans[0].windowEndSec >= 20
+            ? uncommittedPlans
+            : [];
+
+        for (const plan of readyPlans) {
+          if (rec.closed || rec.liveAiPaused) break;
+          if (rec.liveDispatchedIndices.has(plan.batchIndex)) continue;
+          if (rec.liveInFlightBatches.size >= LIVE_AI_CONCURRENCY) break;
+
+          // 先纯文件读取并严格确认 PCM 已落盘完整；不够则延后下一轮，不标派发
+          const readPromise = readCompactBatchPcmFromFile(rec.pcmPath, plan);
+          rec.livePcmReadPromises.add(readPromise);
+          const pcmSlice = await readPromise.finally(() => {
+            rec.livePcmReadPromises.delete(readPromise);
+          });
+          if (!pcmSlice || pcmSlice.durationSec < 0.3) {
+            break;
+          }
+
+          // PCM 读满入内存后再正式锁定不可变批次计划并登记派发
+          rec.liveCommittedPlans.push(plan);
+          rec.liveDispatchedIndices.add(plan.batchIndex);
+          this.persistLiveCacheSnapshot(rec).catch(() => {});
+
+          const prevCtx = buildPrevBatchContext(rec.liveCompletedBatches.get(plan.batchIndex - 1));
+          const taskPromise: Promise<RecapCachedAudioBatch | null> = (async () => {
+            try {
+              const batch = await encodeCompactBatchSlice(pcmSlice);
+              console.log(
+                `[Recap] 随录随处理已派发第 ${plan.batchIndex + 1} 批 | ${batch.durationSec}s (${batch.format.toUpperCase()} ${(batch.audioBuffer.length / 1024).toFixed(0)}KB)${prevCtx ? " [含前情提要]" : ""}`
+              );
+              const completed = await analyzeCompactAudioBatch({
+                baseUrl: rec.liveAiBaseUrl,
+                apiKey: rec.liveAiApiKey,
+                model: rec.liveAiModel,
+                batch,
+                prevContext: prevCtx,
+                timeoutMs: 480_000,
+                maxAttempts: 1,
+              });
+              rec.liveCompletedBatches.set(plan.batchIndex, completed);
+              rec.liveFailedBatches.delete(plan.batchIndex);
+              if (rec.liveFailedBatches.size === 0) {
+                rec.liveAiLastError = null;
+              }
+              await this.persistLiveCacheSnapshot(rec).catch(() => {});
+              console.log(
+                `[Recap] 随录随处理完成第 ${plan.batchIndex + 1} 批 | ${completed.entries.length} 句 | Tokens: ${completed.totalTokens}`
+              );
+              return completed;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              rec.liveFailedBatches.set(plan.batchIndex, msg);
+              rec.liveAiLastError = `第 ${plan.batchIndex + 1} 批: ${msg}`;
+              await this.persistLiveCacheSnapshot(rec).catch(() => {});
+              console.warn(
+                `[Recap] 随录随处理第 ${plan.batchIndex + 1} 批失败（停录后自动补跑）:`,
+                msg
+              );
+              return null;
+            } finally {
+              rec.liveInFlightBatches.delete(plan.batchIndex);
+              if (!rec.closed) {
+                this.broadcastStatus().catch(() => {});
+              }
+            }
+          })();
+
+          rec.liveInFlightBatches.set(plan.batchIndex, taskPromise);
+          this.broadcastStatus().catch(() => {});
+        }
+      } finally {
+        scanning = false;
       }
     };
 
-    rec.liveAiTimer = setInterval(scan, 8_000);
+    rec.liveAiTimer = setInterval(() => {
+      scan().catch(() => {});
+    }, 8_000);
     rec.liveAiTimer.unref?.();
   }
 
@@ -914,9 +1146,11 @@ class RecapRecorderManager {
       if (rec.mixTimer) clearInterval(rec.mixTimer);
       if (rec.idleTimer) clearInterval(rec.idleTimer);
       if (rec.liveAiTimer) clearInterval(rec.liveAiTimer);
+      if (rec.checkpointTimer) clearInterval(rec.checkpointTimer);
       rec.mixTimer = null;
       rec.idleTimer = null;
       rec.liveAiTimer = null;
+      rec.checkpointTimer = null;
 
       // 封口所有未完结句子
       for (const [sp, utt] of [...rec.activeUtterances.entries()]) {
@@ -934,14 +1168,14 @@ class RecapRecorderManager {
       rec.decoders.clear();
       rec.sampleQueues.clear();
 
-      // 退出 TS3 语音频道
+      // 退出 TS3 语音频道（诚实提示正在保存，避免归档前提前宣布已保存）
       await sendChannelMessage(
         rec.client,
-        "⏹ 本场开黑记录已结束，完整录音与声学统计已保存至网页「开黑日报」"
+        "⏹ 本场开黑记录已结束，正在封装完整录音至网页「开黑日报」..."
       ).catch(() => {});
       await rec.client.disconnect().catch(() => {});
 
-      // 关闭并等待 PCM 文件流刷盘完成，同时等待任何正在进行的随录 PCM 片段读取结束
+      // 关闭并等待 PCM 文件流刷盘完成，同时等待任何正在进行的随录纯文件读取结束（毫秒级，不等待 FFmpeg）
       await new Promise<void>((resolve) => {
         if (rec.pcmStream.closed || rec.pcmStream.destroyed) {
           resolve();
@@ -962,9 +1196,8 @@ class RecapRecorderManager {
         await fs.promises.writeFile(rec.pcmPath, Buffer.alloc(RECORDER_SAMPLE_RATE * 2));
       }
 
-      // 封装为最终存档音频（MP3 或无 ffmpeg 时的 WAV）并删除临时 PCM
+      // 封装为最终存档音频（MP3 或无 ffmpeg 时的 WAV）；保留临时 PCM 直到 meta.json 原子落盘成功后再清理！
       const archived = await encodePcmToArchiveAudio(rec.pcmPath, rec.sessionDir, "full");
-      await fs.promises.unlink(rec.pcmPath).catch(() => {});
 
       // 计算说话人声学统计
       const totalSpeechTicks = Array.from(rec.speakers.values()).reduce(
@@ -1071,10 +1304,17 @@ class RecapRecorderManager {
       for (const [idx, batchRes] of rec.liveCompletedBatches.entries()) {
         liveCompletedObj[String(idx)] = batchRes;
       }
-      const hasLiveCache = Object.keys(liveCompletedObj).length > 0;
+      const liveFailedObj: Record<string, string> = {};
+      for (const [idx, errMsg] of rec.liveFailedBatches.entries()) {
+        liveFailedObj[String(idx)] = errMsg;
+      }
+      const hasLiveCache =
+        Object.keys(liveCompletedObj).length > 0 || rec.liveCommittedPlans.length > 0;
       const inFlightSnapshot = new Map(rec.liveInFlightBatches);
+      // 若用户录制中手动暂停了 AI 分析，停录不自动扣费（但保留已完成的随录缓存供随时手动继续）
       const shouldAutoFinalizeAi =
         rec.liveAiEnabled &&
+        !rec.liveAiPaused &&
         (hasLiveCache || inFlightSnapshot.size > 0 || effectiveSpeechSec >= 20);
 
       const detail: RecapSessionDetail = {
@@ -1098,18 +1338,22 @@ class RecapRecorderManager {
         audioAvailable: true,
         starred: false,
         aiStatus: shouldAutoFinalizeAi ? "analyzing" : "idle",
-        aiProgress: shouldAutoFinalizeAi ? 10 : 0,
+        aiProgress: shouldAutoFinalizeAi ? 8 : 0,
         aiStage: shouldAutoFinalizeAi
           ? hasLiveCache || inFlightSnapshot.size > 0
-            ? `已继承 ${Object.keys(liveCompletedObj).length} 批随录缓存（在途 ${inFlightSnapshot.size} 批），正在收尾尾批与撰写战报...`
+            ? `已继承 ${Object.keys(liveCompletedObj).length} 批随录缓存（在途 ${inFlightSnapshot.size} 批），正在接管并收尾战报...`
             : "随录随处理已开启，正在自动流式听音并生成战报..."
+          : rec.liveAiEnabled && !rec.liveAiPaused && effectiveSpeechSec < 20
+          ? "有效人声不足 20 秒，已保存录音（未自动扣费，可手动点击生成战报）"
           : undefined,
         aiBatchCache: hasLiveCache
           ? {
               audioModel: rec.liveAiModel,
               maxBatchSec: rec.liveBatchTargetSec,
               totalBatches: 0,
+              committedPlans: rec.liveCommittedPlans,
               completed: liveCompletedObj,
+              failedBatches: Object.keys(liveFailedObj).length > 0 ? liveFailedObj : undefined,
               updatedAt: Date.now(),
             }
           : undefined,
@@ -1121,19 +1365,49 @@ class RecapRecorderManager {
         highlights: [],
       };
 
+      // 先落盘 meta.json 与 index.json，确认安全后再清理临时 PCM 与检查点（消除孤立音频窗口）
       await saveRecapSession(detail);
+      await fs.promises.unlink(rec.pcmPath).catch(() => {});
+      await fs.promises.unlink(getSessionLiveCheckpointPath(rec.sessionId)).catch(() => {});
+      await fs.promises.unlink(getSessionLiveCachePath(rec.sessionId)).catch(() => {});
+
       console.log(
         `[Recap] 录制完成 ${detail.id} | 总时长 ${durationSec}s | 有效人声 ${effectiveSpeechSec}s | 随录已完成 ${Object.keys(liveCompletedObj).length} 批 / 在途 ${inFlightSnapshot.size} 批 | 成员 ${speakerStats.length} 人 | 文件 ${archived.filename} (${Math.round(archived.size / 1024)}KB)${reason ? ` | ${reason}` : ""}`
       );
       ts3Manager.broadcast("recap_updated", { sessionId: detail.id });
 
       if (shouldAutoFinalizeAi) {
-        // 后台异步收尾尾批 + 生成战报与高光，不阻塞 /api/recap/stop 接口返回
+        // 后台异步收尾尾批 + 生成战报与高光，锁定原听音模型防止设置变更导致重听
         analyzeRecapSession(detail.id, {
           inFlightLiveBatches: inFlightSnapshot,
+          lockedAudioModel: rec.liveAiModel,
         }).catch((err) => {
           console.error(`[Recap] 停录自动收尾 AI 分析失败 (${detail.id}):`, err);
         });
+      } else if (inFlightSnapshot.size > 0) {
+        // 即使暂停了自动收尾，也要把已经发出的在途 Promise 结果收回存档，绝不浪费已付费 Token！
+        Promise.allSettled(
+          Array.from(inFlightSnapshot.entries()).map(([idx, p]) =>
+            p.then(async (res) => {
+              if (!res) return;
+              const { mutateRecapSession } = await import("./storage.js");
+              await mutateRecapSession(detail.id, (cur) => {
+                if (!cur.aiBatchCache) {
+                  cur.aiBatchCache = {
+                    audioModel: rec.liveAiModel,
+                    maxBatchSec: rec.liveBatchTargetSec,
+                    totalBatches: 0,
+                    committedPlans: rec.liveCommittedPlans,
+                    completed: {},
+                    updatedAt: Date.now(),
+                  };
+                }
+                cur.aiBatchCache.completed[String(idx)] = res;
+                cur.aiBatchCache.updatedAt = Date.now();
+              });
+            })
+          )
+        ).catch(() => {});
       }
 
       return detail;

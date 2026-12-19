@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -205,6 +206,7 @@ export interface CompactAudioSegmentMap {
 }
 
 export const DEFAULT_AUDIO_BATCH_MAX_SEC = 480;
+export const DEFAULT_AUDIO_BATCH_MAX_UTTERANCES = 140;
 
 /** 获取当前生效的单批紧凑人声上限秒数（默认 480s = 8 分钟纯人声，可用环境变量微调） */
 export function getAudioBatchMaxSec(): number {
@@ -220,6 +222,9 @@ export interface CompactAudioBatch {
   audioBuffer: Buffer;
   format: "mp3" | "wav";
   durationSec: number;
+  windowStartSec: number;
+  windowEndSec: number;
+  fingerprint: string;
   segments: CompactAudioSegmentMap[];
 }
 
@@ -228,116 +233,303 @@ export interface CompactAudioBatchPlan {
   durationSec: number;
   windowStartSec: number;
   windowEndSec: number;
+  utteranceCount: number;
+  fingerprint: string;
   segments: CompactAudioSegmentMap[];
 }
 
+/** 计算批次计划的精确原片区间指纹，用于缓存复用的严格校验 */
+export function computeBatchPlanFingerprint(segments: CompactAudioSegmentMap[]): string {
+  const raw = segments
+    .map(
+      (s) =>
+        `${Math.round(s.origStartSec * 100)}-${Math.round(s.origEndSec * 100)}:${s.utteranceIds.join(",")}`
+    )
+    .join("|");
+  return crypto.createHash("sha1").update(raw).digest("hex").slice(0, 12);
+}
+
+interface NonOverlappingSpan {
+  origStartSec: number;
+  origEndSec: number;
+  speakers: Set<string>;
+  peakDb: number;
+  isClipping: boolean;
+  isOverlap: boolean;
+  utteranceIds: string[];
+}
+
 /**
- * 仅根据说话段元数据规划全部紧凑人声批次（纯内存元数据计算，不解码音频文件）：
- * 默认每批 ≤ 480 秒纯人声（约等于 20~30 分钟实战开黑），无论录 10 分钟还是通宵 12 小时，
- * 规划阶段零内存开销，且支持录制中随录随处理与停录后按需补批！
+ * 先对全部说话段做严格时间轴并集去重，再按 maxSpanSec 切为互不重叠的紧凑区间：
+ * 彻底解决多人长时间叠麦时音频重复送入模型的问题。
+ */
+function buildNonOverlappingSpans(
+  totalSec: number,
+  utterances: RecapUtterance[],
+  maxSpanSec: number,
+  minOriginSec = 0
+): NonOverlappingSpan[] {
+  const sorted = [...utterances]
+    .filter((u) => u.durationSec >= 0.45 && u.endSec > minOriginSec)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+
+  if (sorted.length === 0) {
+    if (minOriginSec > 0) return [];
+    const fallbackEnd = Math.min(totalSec, Math.min(60, maxSpanSec));
+    if (fallbackEnd <= 0.2) return [];
+    return [
+      {
+        origStartSec: 0,
+        origEndSec: fallbackEnd,
+        speakers: new Set(["频道成员"]),
+        peakDb: -20,
+        isClipping: false,
+        isOverlap: false,
+        utteranceIds: [],
+      },
+    ];
+  }
+
+  // 第一步：合并重叠及间隔 <= 1.2s 的区间，形成严格不相交的连续人声岛
+  interface SpeechIsland {
+    startSec: number;
+    endSec: number;
+    utterances: RecapUtterance[];
+  }
+  const islands: SpeechIsland[] = [];
+  for (const u of sorted) {
+    const s = Math.max(minOriginSec, u.startSec - 0.25);
+    const e = Math.min(totalSec, u.endSec + 0.25);
+    if (e - s <= 0.1) continue;
+    const prev = islands[islands.length - 1];
+    if (prev && s <= prev.endSec + 1.2) {
+      prev.endSec = Math.max(prev.endSec, e);
+      prev.utterances.push(u);
+    } else {
+      islands.push({ startSec: s, endSec: e, utterances: [u] });
+    }
+  }
+
+  // 第二步：将超长连续人声岛按 maxSpanSec 切成严格首尾相接、零重叠的子段
+  const spans: NonOverlappingSpan[] = [];
+  const safeMaxSpan = Math.max(4, maxSpanSec);
+  for (const island of islands) {
+    let cursor = island.startSec;
+    while (cursor < island.endSec - 0.05) {
+      const nextEnd = Math.min(island.endSec, cursor + safeMaxSpan);
+      const span: NonOverlappingSpan = {
+        origStartSec: Number(cursor.toFixed(2)),
+        origEndSec: Number(nextEnd.toFixed(2)),
+        speakers: new Set<string>(),
+        peakDb: -90,
+        isClipping: false,
+        isOverlap: false,
+        utteranceIds: [],
+      };
+      for (const u of island.utterances) {
+        const uMid = (u.startSec + u.endSec) / 2;
+        const overlaps = u.endSec > cursor && u.startSec < nextEnd;
+        if (!overlaps) continue;
+        span.speakers.add(u.speaker);
+        if (u.peakDb > span.peakDb) span.peakDb = u.peakDb;
+        if (u.isClipping) span.isClipping = true;
+        if (u.isOverlap) span.isOverlap = true;
+        // 每条说话段仅归属中点落入的那个子段（若岛只有一段则必然归属），避免跨子段重复计数
+        if (
+          (uMid >= cursor && uMid <= nextEnd) ||
+          (cursor === island.startSec && uMid < cursor) ||
+          (nextEnd === island.endSec && uMid > nextEnd)
+        ) {
+          span.utteranceIds.push(u.id);
+        }
+      }
+      if (span.speakers.size === 0 && island.utterances.length > 0) {
+        span.speakers.add(island.utterances[0].speaker);
+        span.peakDb = island.utterances[0].peakDb;
+      }
+      if (span.origEndSec - span.origStartSec > 0.2) {
+        spans.push(span);
+      }
+      cursor = nextEnd;
+    }
+  }
+
+  return spans;
+}
+
+/**
+ * 根据说话段元数据规划紧凑人声批次（纯内存计算）：
+ * - 严格并集去重（零叠麦重复音频）
+ * - 计入 0.35s 拼接静音，严格 ≤ maxBatchSec 且 ≤ maxBatchUtterances
+ * - 达到 75% 容量且遇到 ≥3 秒自然停顿时顺势封批，避免在热聊中间硬切
  */
 export function planCompactAudioBatches(
   totalDurationSec: number,
   utterances: RecapUtterance[],
-  maxBatchSec = DEFAULT_AUDIO_BATCH_MAX_SEC
+  maxBatchSec = DEFAULT_AUDIO_BATCH_MAX_SEC,
+  options?: {
+    startBatchIndex?: number;
+    minOriginSec?: number;
+    maxBatchUtterances?: number;
+  }
 ): CompactAudioBatchPlan[] {
   const totalSec = Math.max(0, totalDurationSec);
   if (totalSec <= 0.5) return [];
 
-  const sorted = [...utterances]
-    .filter((u) => u.durationSec >= 0.45)
-    .sort((a, b) => a.startSec - b.startSec);
+  const minOriginSec = Math.max(0, options?.minOriginSec ?? 0);
+  const startBatchIndex = options?.startBatchIndex ?? 0;
+  const maxBatchUtterances = options?.maxBatchUtterances ?? DEFAULT_AUDIO_BATCH_MAX_UTTERANCES;
+  const maxSpanSec = Math.min(45, Math.max(4, maxBatchSec));
 
-  interface MergedSpan {
-    origStartSec: number;
-    origEndSec: number;
-    speakers: Set<string>;
-    peakDb: number;
-    isClipping: boolean;
-    isOverlap: boolean;
-    utteranceIds: string[];
-  }
-
-  const spans: MergedSpan[] = [];
-  if (sorted.length === 0) {
-    const fallbackEnd = Math.min(totalSec, 60);
-    spans.push({
-      origStartSec: 0,
-      origEndSec: fallbackEnd,
-      speakers: new Set(["频道成员"]),
-      peakDb: -20,
-      isClipping: false,
-      isOverlap: false,
-      utteranceIds: [],
-    });
-  } else {
-    for (const u of sorted) {
-      const s = Math.max(0, u.startSec - 0.25);
-      const e = Math.min(totalSec, u.endSec + 0.25);
-      const prev = spans[spans.length - 1];
-      if (prev && s <= prev.origEndSec + 1.2 && e - prev.origStartSec <= 45) {
-        prev.origEndSec = Math.max(prev.origEndSec, e);
-        prev.speakers.add(u.speaker);
-        prev.peakDb = Math.max(prev.peakDb, u.peakDb);
-        prev.isClipping = prev.isClipping || u.isClipping;
-        prev.isOverlap = prev.isOverlap || u.isOverlap;
-        prev.utteranceIds.push(u.id);
-      } else {
-        spans.push({
-          origStartSec: s,
-          origEndSec: e,
-          speakers: new Set([u.speaker]),
-          peakDb: u.peakDb,
-          isClipping: u.isClipping,
-          isOverlap: u.isOverlap,
-          utteranceIds: [u.id],
-        });
-      }
-    }
-  }
+  const spans = buildNonOverlappingSpans(totalSec, utterances, maxSpanSec, minOriginSec);
+  if (spans.length === 0) return [];
 
   const plans: CompactAudioBatchPlan[] = [];
   let curSegments: CompactAudioSegmentMap[] = [];
   let curSec = 0;
+  let curUttCount = 0;
 
   const flushPlan = () => {
     if (curSegments.length === 0) return;
     plans.push({
-      batchIndex: plans.length,
+      batchIndex: startBatchIndex + plans.length,
       durationSec: Number(curSec.toFixed(2)),
       windowStartSec: curSegments[0].origStartSec,
       windowEndSec: curSegments[curSegments.length - 1].origEndSec,
+      utteranceCount: curUttCount,
+      fingerprint: computeBatchPlanFingerprint(curSegments),
       segments: curSegments,
     });
     curSegments = [];
     curSec = 0;
+    curUttCount = 0;
   };
 
   for (const span of spans) {
-    const spanDur = span.origEndSec - span.origStartSec;
+    const spanDur = Number((span.origEndSec - span.origStartSec).toFixed(2));
     if (spanDur <= 0.2) continue;
-    if (curSec > 0 && curSec + spanDur > maxBatchSec) {
+
+    const gapSec = curSegments.length > 0 ? 0.35 : 0;
+    const prevOrigEnd =
+      curSegments.length > 0 ? curSegments[curSegments.length - 1].origEndSec : span.origStartSec;
+    const naturalPauseSec = span.origStartSec - prevOrigEnd;
+
+    const exceedsTime = curSec > 0 && curSec + gapSec + spanDur > maxBatchSec + 0.001;
+    const exceedsUtterances =
+      curUttCount > 0 && curUttCount + span.utteranceIds.length > maxBatchUtterances;
+    // 智能自然停顿切批：进入高水位（≥75%）且遇到 ≥3 秒自然空档时顺势切分，减少话说到一半被砍断
+    const hitNaturalBoundary =
+      curSegments.length > 0 &&
+      naturalPauseSec >= 3.0 &&
+      (curSec >= maxBatchSec * 0.75 || curUttCount >= maxBatchUtterances * 0.75);
+
+    if (exceedsTime || exceedsUtterances || hitNaturalBoundary) {
       flushPlan();
     }
+
     if (curSegments.length > 0) {
-      curSec += 0.35;
+      curSec = Number((curSec + 0.35).toFixed(2));
     }
+    const cStart = Number(curSec.toFixed(2));
+    const cEnd = Number((curSec + spanDur).toFixed(2));
     curSegments.push({
-      compactStartSec: Number(curSec.toFixed(2)),
-      compactEndSec: Number((curSec + spanDur).toFixed(2)),
-      origStartSec: Number(span.origStartSec.toFixed(2)),
-      origEndSec: Number(span.origEndSec.toFixed(2)),
+      compactStartSec: cStart,
+      compactEndSec: cEnd,
+      origStartSec: span.origStartSec,
+      origEndSec: span.origEndSec,
       speakers: Array.from(span.speakers),
       peakDb: Number(span.peakDb.toFixed(1)),
       isClipping: span.isClipping,
       isOverlap: span.isOverlap,
       utteranceIds: span.utteranceIds,
     });
-    curSec += spanDur;
+    curSec = cEnd;
+    curUttCount += span.utteranceIds.length;
   }
 
   flushPlan();
   return plans;
+}
+
+/**
+ * 停录后衔接随录不可变前缀：保留已提交的 committedPlans 原封不动，仅对尚未提交的尾部说话段重新规划。
+ * 彻底消除录制中与停录后前序批次索引错位或边缘漏算！
+ */
+export function planTailCompactAudioBatches(
+  totalDurationSec: number,
+  allUtterances: RecapUtterance[],
+  committedPlans: CompactAudioBatchPlan[],
+  maxBatchSec = DEFAULT_AUDIO_BATCH_MAX_SEC
+): CompactAudioBatchPlan[] {
+  if (committedPlans.length === 0) {
+    return planCompactAudioBatches(totalDurationSec, allUtterances, maxBatchSec);
+  }
+  const normalizedCommitted = committedPlans
+    .slice()
+    .sort((a, b) => a.batchIndex - b.batchIndex)
+    .map((p, idx) => ({
+      ...p,
+      batchIndex: idx,
+      fingerprint: p.fingerprint || computeBatchPlanFingerprint(p.segments),
+      utteranceCount:
+        p.utteranceCount ?? p.segments.reduce((sum, s) => sum + s.utteranceIds.length, 0),
+    }));
+
+  const committedIds = new Set<string>();
+  let committedUntilSec = 0;
+  for (const p of normalizedCommitted) {
+    if (p.windowEndSec > committedUntilSec) committedUntilSec = p.windowEndSec;
+    for (const s of p.segments) {
+      for (const id of s.utteranceIds) committedIds.add(id);
+    }
+  }
+
+  const remainingUtterances = allUtterances.filter(
+    (u) => !committedIds.has(u.id) && u.endSec > committedUntilSec + 0.05
+  );
+  if (remainingUtterances.length === 0) {
+    return normalizedCommitted;
+  }
+
+  const tailPlans = planCompactAudioBatches(totalDurationSec, remainingUtterances, maxBatchSec, {
+    startBatchIndex: normalizedCommitted.length,
+    minOriginSec: committedUntilSec,
+  });
+  return [...normalizedCommitted, ...tailPlans];
+}
+
+/** 将超密触发模型输出长度截断的单批计划按中点拆成两半（供自动拆批重试使用） */
+export function splitCompactBatchPlan(
+  plan: CompactAudioBatchPlan
+): [CompactAudioBatchPlan, CompactAudioBatchPlan] | null {
+  if (plan.segments.length < 2) return null;
+  const mid = Math.ceil(plan.segments.length / 2);
+  const rebuild = (segs: CompactAudioSegmentMap[]): CompactAudioBatchPlan => {
+    let cur = 0;
+    let uttCount = 0;
+    const remapped: CompactAudioSegmentMap[] = segs.map((s, idx) => {
+      if (idx > 0) cur = Number((cur + 0.35).toFixed(2));
+      const dur = Number((s.origEndSec - s.origStartSec).toFixed(2));
+      const out: CompactAudioSegmentMap = {
+        ...s,
+        compactStartSec: cur,
+        compactEndSec: Number((cur + dur).toFixed(2)),
+      };
+      cur = out.compactEndSec;
+      uttCount += s.utteranceIds.length;
+      return out;
+    });
+    return {
+      batchIndex: plan.batchIndex,
+      durationSec: cur,
+      windowStartSec: remapped[0].origStartSec,
+      windowEndSec: remapped[remapped.length - 1].origEndSec,
+      utteranceCount: uttCount,
+      fingerprint: computeBatchPlanFingerprint(remapped),
+      segments: remapped,
+    };
+  };
+  return [rebuild(plan.segments.slice(0, mid)), rebuild(plan.segments.slice(mid))];
 }
 
 /** 仅解码指定时间窗口 [startSec, endSec] 为 16kHz mono PCM，避免 10 小时通宵录音全量加载爆内存 */
@@ -435,10 +627,11 @@ async function decodeAudioWindowToPcm16k(
 
 /**
  * 将内存中的 16kHz 单声道 Int16 PCM 编码为 32kbps 单声道 MP3（体积比 WAV 小 ~8 倍，大幅加速上传）；
- * 若宿主机未安装 ffmpeg 或编码失败，自动无感回退为 16kHz WAV。
+ * 带 45s 超时保护防止 FFmpeg 异常挂死；若宿主机未安装 ffmpeg 或编码失败，自动无感回退为 16kHz WAV。
  */
 export async function encodePcm16kBufferToAudio(
-  pcmAll: Buffer
+  pcmAll: Buffer,
+  timeoutMs = 45_000
 ): Promise<{ buffer: Buffer; format: "mp3" | "wav" }> {
   const wavFallback = () => ({
     buffer: Buffer.concat([buildWavHeader(pcmAll.length), pcmAll]),
@@ -479,6 +672,19 @@ export async function encodePcm16kBufferToAudio(
       );
       const chunks: Buffer[] = [];
       let stderr = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        reject(new Error(`ffmpeg mp3 内存编码超时 (${Math.round(timeoutMs / 1000)}s)`));
+      }, timeoutMs);
+      timer.unref?.();
+
       proc.stdout.on("data", (c: Buffer) => chunks.push(c));
       proc.stderr.on("data", (c: Buffer) => {
         stderr += c.toString("utf-8");
@@ -487,8 +693,16 @@ export async function encodePcm16kBufferToAudio(
       proc.stdin.on("error", () => {
         // 忽略子进程提前退出引发的 EPIPE
       });
-      proc.on("error", reject);
+      proc.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
       proc.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         if (code === 0 && chunks.length > 0) {
           resolve(Buffer.concat(chunks));
         } else {
@@ -504,65 +718,123 @@ export async function encodePcm16kBufferToAudio(
   }
 }
 
+export interface CompactBatchPcmSlice {
+  batchIndex: number;
+  pcmAll: Buffer;
+  durationSec: number;
+  windowStartSec: number;
+  windowEndSec: number;
+  fingerprint: string;
+  segments: CompactAudioSegmentMap[];
+}
+
 /**
- * 录制中专用：直接从正在顺序追加写入的 raw.pcm 中按字节偏移精准提取已封口的单批紧凑音频。
- * 文件读取仅耗时几毫秒并立即关闭句柄，随后在内存中压缩为 MP3/WAV，不干扰录音写入也不阻塞停录封装。
+ * 录制中纯文件读取阶段（与 FFmpeg 编码解耦，不阻塞停录封装）：
+ * - 严格检查文件已落盘长度是否覆盖全批次最晚采样点，不够时返回 null 由下一轮重试，绝不静默截短；
+ * - 循环 fh.read 直到读满目标字节，遇提前 EOF 同样返回 null 拒绝残缺音频。
  */
-export async function extractCompactBatchFromPcmFile(
+export async function readCompactBatchPcmFromFile(
   pcmPath: string,
   plan: CompactAudioBatchPlan
-): Promise<CompactAudioBatch> {
+): Promise<CompactBatchPcmSlice | null> {
+  if (plan.segments.length === 0) return null;
+
+  const requiredEndByte =
+    Math.ceil(plan.windowEndSec * RECORDER_SAMPLE_RATE) * RECORDER_BYTES_PER_SAMPLE;
   const gapSamples = Math.round(0.35 * RECORDER_SAMPLE_RATE);
   const gapBuf = Buffer.alloc(gapSamples * RECORDER_BYTES_PER_SAMPLE);
-
-  const chunks: Buffer[] = [];
-  const actualSegments: CompactAudioSegmentMap[] = [];
-  let curSec = 0;
 
   const fh = await fs.promises.open(pcmPath, "r");
   try {
     const stat = await fh.stat();
-    const fileSize = stat.size;
+    if (stat.size < requiredEndByte) {
+      return null;
+    }
+
+    const chunks: Buffer[] = [];
+    const actualSegments: CompactAudioSegmentMap[] = [];
+    let curSec = 0;
+
     for (const seg of plan.segments) {
-      const sByte = Math.min(fileSize, Math.max(0, Math.floor(seg.origStartSec * RECORDER_SAMPLE_RATE) * 2));
-      const eByte = Math.min(fileSize, Math.max(sByte, Math.ceil(seg.origEndSec * RECORDER_SAMPLE_RATE) * 2));
-      // 确保按 2 字节对齐
+      const sByte = Math.max(0, Math.floor(seg.origStartSec * RECORDER_SAMPLE_RATE) * 2);
+      const eByte = Math.max(sByte, Math.ceil(seg.origEndSec * RECORDER_SAMPLE_RATE) * 2);
       const len = Math.floor((eByte - sByte) / 2) * 2;
       if (len <= 0) continue;
+      if (eByte > stat.size) return null;
+
       const slice = Buffer.alloc(len);
-      const { bytesRead } = await fh.read(slice, 0, len, sByte);
-      const validLen = Math.floor(bytesRead / 2) * 2;
-      if (validLen <= 0) continue;
-      const validSlice = validLen === len ? slice : slice.subarray(0, validLen);
+      let offset = 0;
+      while (offset < len) {
+        const { bytesRead } = await fh.read(slice, offset, len - offset, sByte + offset);
+        if (bytesRead <= 0) {
+          // 遇到提前 EOF，拒绝残缺批次
+          return null;
+        }
+        offset += bytesRead;
+      }
+
       if (chunks.length > 0) {
         chunks.push(gapBuf);
         curSec += 0.35;
       }
-      const dur = validSlice.length / RECORDER_BYTES_PER_SEC;
+      const dur = slice.length / RECORDER_BYTES_PER_SEC;
       actualSegments.push({
         ...seg,
         compactStartSec: Number(curSec.toFixed(2)),
         compactEndSec: Number((curSec + dur).toFixed(2)),
       });
-      chunks.push(validSlice);
+      chunks.push(slice);
       curSec += dur;
     }
+
+    if (chunks.length === 0) return null;
+    const pcmAll = Buffer.concat(chunks);
+    return {
+      batchIndex: plan.batchIndex,
+      pcmAll,
+      durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
+      windowStartSec: plan.windowStartSec,
+      windowEndSec: plan.windowEndSec,
+      fingerprint: plan.fingerprint || computeBatchPlanFingerprint(actualSegments),
+      segments: actualSegments,
+    };
   } finally {
     await fh.close();
   }
+}
 
-  const pcmAll = Buffer.concat(chunks);
-  const encoded = await encodePcm16kBufferToAudio(pcmAll);
+/** 将已读入内存的紧凑 PCM 片段编码为待发送的音频批次 */
+export async function encodeCompactBatchSlice(
+  slice: CompactBatchPcmSlice
+): Promise<CompactAudioBatch> {
+  const encoded = await encodePcm16kBufferToAudio(slice.pcmAll);
   return {
-    batchIndex: plan.batchIndex,
+    batchIndex: slice.batchIndex,
     audioBuffer: encoded.buffer,
     format: encoded.format,
-    durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
-    segments: actualSegments,
+    durationSec: slice.durationSec,
+    windowStartSec: slice.windowStartSec,
+    windowEndSec: slice.windowEndSec,
+    fingerprint: slice.fingerprint,
+    segments: slice.segments,
   };
 }
 
-/** 按需从存档音频文件精准提取单批紧凑音频（优先 32k MP3，无 ffmpeg 回退 WAV） */
+/** 录制中便捷封装：读取 + 压缩单批（不足完整字节时返回 null） */
+export async function extractCompactBatchFromPcmFile(
+  pcmPath: string,
+  plan: CompactAudioBatchPlan
+): Promise<CompactAudioBatch | null> {
+  const slice = await readCompactBatchPcmFromFile(pcmPath, plan);
+  if (!slice) return null;
+  return encodeCompactBatchSlice(slice);
+}
+
+/**
+ * 按需从存档音频文件精准提取单批紧凑音频（优先 32k MP3，无 ffmpeg 回退 WAV）：
+ * 使用分组窗口解码（每组跨度 ≤ 240s、段间空隙 ≤ 30s），既避免一次解码 20 分钟占 38MB 内存，
+ * 也避免 150 段稀疏发言启动 150 次 FFmpeg 子进程。
+ */
 export async function extractSingleCompactBatchAudio(
   audioPath: string,
   plan: CompactAudioBatchPlan
@@ -570,21 +842,34 @@ export async function extractSingleCompactBatchAudio(
   const gapSamples = Math.round(0.35 * RECORDER_SAMPLE_RATE);
   const gapBuf = Buffer.alloc(gapSamples * RECORDER_BYTES_PER_SAMPLE);
 
+  const clusters: Array<{ startSec: number; endSec: number; segs: CompactAudioSegmentMap[] }> = [];
+  for (const seg of plan.segments) {
+    const prev = clusters[clusters.length - 1];
+    if (
+      prev &&
+      seg.origStartSec - prev.endSec <= 30 &&
+      seg.origEndSec - prev.startSec <= 240
+    ) {
+      prev.endSec = Math.max(prev.endSec, seg.origEndSec);
+      prev.segs.push(seg);
+    } else {
+      clusters.push({
+        startSec: seg.origStartSec,
+        endSec: seg.origEndSec,
+        segs: [seg],
+      });
+    }
+  }
+
   const chunks: Buffer[] = [];
   const actualSegments: CompactAudioSegmentMap[] = [];
   let curSec = 0;
 
-  // 若整批窗口跨度 ≤ 20 分钟，一次窗口解码后内存切段更快；若跨度很大（中间静默很久），按段定点解码防大窗占内存
-  const spanWindow = plan.windowEndSec - plan.windowStartSec;
-  if (spanWindow <= 1200) {
-    const windowPcm = await decodeAudioWindowToPcm16k(
-      audioPath,
-      plan.windowStartSec,
-      plan.windowEndSec
-    );
-    for (const seg of plan.segments) {
-      const relStart = Math.max(0, seg.origStartSec - plan.windowStartSec);
-      const relEnd = Math.max(relStart, seg.origEndSec - plan.windowStartSec);
+  for (const cluster of clusters) {
+    const windowPcm = await decodeAudioWindowToPcm16k(audioPath, cluster.startSec, cluster.endSec);
+    for (const seg of cluster.segs) {
+      const relStart = Math.max(0, seg.origStartSec - cluster.startSec);
+      const relEnd = Math.max(relStart, seg.origEndSec - cluster.startSec);
       const sByte = Math.floor(relStart * RECORDER_SAMPLE_RATE) * 2;
       const eByte = Math.min(windowPcm.length, Math.ceil(relEnd * RECORDER_SAMPLE_RATE) * 2);
       if (eByte <= sByte) continue;
@@ -602,23 +887,6 @@ export async function extractSingleCompactBatchAudio(
       chunks.push(slice);
       curSec += dur;
     }
-  } else {
-    for (const seg of plan.segments) {
-      const slice = await decodeAudioWindowToPcm16k(audioPath, seg.origStartSec, seg.origEndSec);
-      if (slice.length === 0) continue;
-      if (chunks.length > 0) {
-        chunks.push(gapBuf);
-        curSec += 0.35;
-      }
-      const dur = slice.length / RECORDER_BYTES_PER_SEC;
-      actualSegments.push({
-        ...seg,
-        compactStartSec: Number(curSec.toFixed(2)),
-        compactEndSec: Number((curSec + dur).toFixed(2)),
-      });
-      chunks.push(slice);
-      curSec += dur;
-    }
   }
 
   const pcmAll = Buffer.concat(chunks);
@@ -628,6 +896,9 @@ export async function extractSingleCompactBatchAudio(
     audioBuffer: encoded.buffer,
     format: encoded.format,
     durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
+    windowStartSec: plan.windowStartSec,
+    windowEndSec: plan.windowEndSec,
+    fingerprint: plan.fingerprint || computeBatchPlanFingerprint(actualSegments),
     segments: actualSegments,
   };
 }
@@ -718,6 +989,9 @@ export function buildCompactAudioBatches(
       audioBuffer: wavBuffer,
       format: "wav",
       durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
+      windowStartSec: curSegments[0]?.origStartSec ?? 0,
+      windowEndSec: curSegments[curSegments.length - 1]?.origEndSec ?? 0,
+      fingerprint: computeBatchPlanFingerprint(curSegments),
       segments: curSegments,
     });
     curChunks = [];

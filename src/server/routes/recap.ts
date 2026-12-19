@@ -10,10 +10,11 @@ import { importServerFileToLibrary } from "../music/library.js";
 import { ts3Manager } from "../ts3.js";
 import { clipHighlightAudio } from "../recap/audio-utils.js";
 import {
-  analyzeRecapSession,
+  cancelAnalyzeRecapSession,
   generateDailySummary,
   isSessionAnalyzing,
   testRecapAiConnection,
+  tryStartAnalyzeRecapSession,
 } from "../recap/analyzer.js";
 import { recapRecorder } from "../recap/recorder.js";
 import {
@@ -130,7 +131,22 @@ recapRoutes.post("/start", zValidator("json", startSchema), async (c) => {
   }
 });
 
-/** 手动停止录制并保存完整录音与零成本声学统计（不自动扣费调 AI） */
+/** 录制中暂停/继续派发新的后台听音批次（保留录音与已完成缓存） */
+recapRoutes.post(
+  "/live-ai/pause",
+  zValidator("json", z.object({ paused: z.boolean() })),
+  async (c) => {
+    try {
+      const { paused } = c.req.valid("json");
+      const status = await recapRecorder.setLiveAiPaused(paused);
+      return c.json({ status });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+);
+
+/** 手动停止录制并保存完整录音与零成本声学统计（若开启随录随处理则自动后台收尾战报） */
 recapRoutes.post("/stop", async (c) => {
   try {
     const session = await recapRecorder.stop("用户手动停止");
@@ -154,12 +170,11 @@ recapRoutes.get("/sessions/:id", async (c) => {
   return c.json({ session });
 });
 
-/** 手动触发（或重新触发）AI 多模态原声分析 + 高光剪辑（默认断点续传，可选 forceRestart 从头听音） */
+/** 手动触发（或重新触发）AI 多模态原声分析 + 高光剪辑（同步占位消除并发双击竞态） */
 recapRoutes.post("/sessions/:id/analyze", async (c) => {
   const id = c.req.param("id");
-  if (isSessionAnalyzing(id)) {
-    return c.json({ error: "该场次正在分析中，请稍候" }, 409);
-  }
+  const existing = await getRecapSession(id);
+  if (!existing) return c.json({ error: "找不到该录制场次" }, 404);
 
   let forceRestart = false;
   try {
@@ -169,26 +184,33 @@ recapRoutes.post("/sessions/:id/analyze", async (c) => {
     // 兼容空 body 请求
   }
 
-  const updated = await mutateRecapSession(id, (cur) => {
-    cur.aiStatus = "analyzing";
-    cur.aiProgress = 5;
-    cur.aiStage = forceRestart ? "正在清空缓存并重新听音..." : "已提交分析任务...";
-    cur.aiError = undefined;
-  });
-  if (!updated) return c.json({ error: "找不到该录制场次" }, 404);
+  const launch = tryStartAnalyzeRecapSession(id, { forceRestart });
+  if (!launch.started) {
+    return c.json({ error: "该场次正在分析中，请稍候" }, 409);
+  }
 
-  ts3Manager.broadcast("recap_updated", {
-    sessionId: id,
-    aiStatus: "analyzing",
-    aiProgress: 5,
-    aiStage: updated.session.aiStage,
-  });
-
-  analyzeRecapSession(id, { forceRestart }).catch((err) => {
+  launch.promise?.catch((err) => {
     console.error(`[Recap] 场次 ${id} AI 分析失败:`, err);
   });
 
-  return c.json({ started: true, session: updated.session }, 202);
+  const preview: typeof existing = {
+    ...existing,
+    aiStatus: "analyzing",
+    aiProgress: Math.max(5, existing.aiProgress || 0),
+    aiStage: forceRestart ? "正在清空缓存并重新听音..." : "已提交分析任务...",
+    aiError: undefined,
+  };
+  return c.json({ started: true, session: preview }, 202);
+});
+
+/** 安全停止正在运行的后续 AI 分析任务（保留已完成批次断点缓存） */
+recapRoutes.post("/sessions/:id/analyze/cancel", async (c) => {
+  const id = c.req.param("id");
+  const cancelled = cancelAnalyzeRecapSession(id);
+  if (!cancelled) {
+    return c.json({ error: "该场次当前没有正在运行的分析任务" }, 400);
+  }
+  return c.json({ cancelled: true });
 });
 
 /** 手动自定义剪辑一段高光音频（完整保留用户选区，串行写盘绝不被 AI 分析进度覆盖） */

@@ -14,7 +14,7 @@ import { recapRoutes } from "./routes/recap.js";
 import { musicManager } from "./music/manager.js";
 import { registerChatCommands } from "./music/commands.js";
 import { voiceSessionManager } from "./ts3-voice.js";
-import { cleanupExpiredRecapAudio } from "./recap/storage.js";
+import { cleanupExpiredRecapAudio, recoverInterruptedRecordings } from "./recap/storage.js";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -128,9 +128,11 @@ async function bootstrap() {
   await getDb();
   registerChatCommands();
   musicManager.start();
-  cleanupExpiredRecapAudio().catch((err) => {
-    console.warn("[Recap] 启动清理过期录音失败:", err);
-  });
+  recoverInterruptedRecordings()
+    .then(() => cleanupExpiredRecapAudio())
+    .catch((err) => {
+      console.warn("[Recap] 启动恢复/清理失败:", err);
+    });
   const cleanupTimer = setInterval(() => {
     cleanupExpiredRecapAudio().catch(() => {});
   }, 6 * 3600 * 1000);

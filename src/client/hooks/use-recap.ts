@@ -138,6 +138,20 @@ export function useRecap(enabled: boolean) {
     };
   }, [enabled, refreshList, loadDetail]);
 
+  // 仅当存在进行中的 AI 分析场次时，每 10 秒低频同步一次状态（防前台 SSE 静默断开漏掉 done 事件）
+  const hasAnalyzingSession =
+    detail?.aiStatus === "analyzing" || sessions.some((s) => s.aiStatus === "analyzing");
+  useEffect(() => {
+    if (!enabled || !hasAnalyzingSession) return;
+    const timer = window.setInterval(() => {
+      refreshList();
+      if (selectedIdRef.current) {
+        loadDetail(selectedIdRef.current);
+      }
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [enabled, hasAnalyzingSession, refreshList, loadDetail]);
+
   // 录制中前端本地每秒递增计时
   useEffect(() => {
     if (!status.recording || !status.startedAt) return;
@@ -239,6 +253,29 @@ export function useRecap(enabled: boolean) {
       return null;
     }
   }, [refreshList, setSelectedId]);
+
+  const toggleLiveAiPause = useCallback(async (paused: boolean) => {
+    try {
+      const next = await api.toggleRecapLiveAiPauseApi(paused);
+      setStatus(next);
+      toast.info(
+        paused
+          ? "已暂停派发新的随录听音批次（继续录音，已完成缓存保留）"
+          : "已恢复随录随处理后台听音"
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换随录分析状态失败");
+    }
+  }, []);
+
+  const cancelAnalyze = useCallback(async (id: string) => {
+    try {
+      await api.cancelRecapAnalyzeApi(id);
+      toast.info("已发送停止信号，正在保留已完成断点缓存...");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "停止分析失败");
+    }
+  }, []);
 
   const triggerAnalyze = useCallback(async (id: string, options?: { forceRestart?: boolean }) => {
     try {
@@ -390,6 +427,8 @@ export function useRecap(enabled: boolean) {
     handleRecapUpdated,
     startRecording,
     stopRecording,
+    toggleLiveAiPause,
+    cancelAnalyze,
     triggerAnalyze,
     toggleStar,
     renameSession,
