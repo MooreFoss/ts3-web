@@ -141,6 +141,8 @@ export interface StoredSettings {
   recapAiApiKey?: string;
   recapAiAudioModel?: string;
   recapAiSummaryModel?: string;
+  recapSummaryReasoningEffort?: "" | "low" | "medium" | "high";
+  recapCustomGlossary?: string;
   recapBotNickname?: string;
   recapRetentionDays?: number;
 }
@@ -168,6 +170,8 @@ export interface MusicSettingsPublic {
   recapAiApiKeyHint: string;
   recapAiAudioModel: string;
   recapAiSummaryModel: string;
+  recapSummaryReasoningEffort: "" | "low" | "medium" | "high";
+  recapCustomGlossary: string;
   recapBotNickname: string;
   recapRetentionDays: number;
 }
@@ -386,6 +390,8 @@ export interface RecapPersona {
   mood: string;
   catchphrases: string[];
   bestQuote: string;
+  /** 最佳金句在完整录音中的起始秒数（用于前端一键直跳原声） */
+  bestQuoteSec?: number;
   roast: string;
 }
 
@@ -393,6 +399,8 @@ export interface RecapWordItem {
   word: string;
   weight: number;
   speaker?: string;
+  /** 在真实原声逐字稿中的命中句数（保证点下去绝不搜出 0 条） */
+  matchCount?: number;
 }
 
 export interface RecapEventItem {
@@ -421,9 +429,13 @@ export interface RecapStoryChapter {
   startSec: number;
   endSec: number;
   timeRange: string;
+  /** 可选：该阶段对应的真实墙钟时间范围，如 20:51 - 21:25 */
+  wallTimeRange?: string;
   mood: string;
   summary: string;
   highlightNote?: string;
+  /** 自动归属到该阶段的高光 ID 列表（供战报内嵌就地试听） */
+  highlightIds?: string[];
 }
 
 export interface RecapAiReport {
@@ -454,6 +466,19 @@ export interface RecapAiReport {
   generatedAt: number;
 }
 
+/** 紧凑片段内的单句物理开麦时间槽（TS3 服务端按独立音频流精确捕获，用于锁死说话人与 0.1s 时间戳） */
+export interface RecapMicSlot {
+  id: string;
+  speaker: string;
+  compactStartSec: number;
+  compactEndSec: number;
+  origStartSec: number;
+  origEndSec: number;
+  peakDb: number;
+  isClipping: boolean;
+  isOverlap: boolean;
+}
+
 export interface RecapBatchPlanSnapshot {
   batchIndex: number;
   durationSec: number;
@@ -471,6 +496,8 @@ export interface RecapBatchPlanSnapshot {
     isClipping: boolean;
     isOverlap: boolean;
     utteranceIds: string[];
+    /** 物理逐句开麦时间槽（新版本生成，旧缓存缺省时平滑降级） */
+    micSlots?: RecapMicSlot[];
   }>;
 }
 
@@ -488,6 +515,8 @@ export interface RecapCachedAudioBatch {
   /** 本时段剧情小结（保证超长录音每一段都能完整进入最终总战报） */
   batchSummary?: string;
   entries: Array<{
+    /** 对应 TS3 物理开麦槽 ID，用于 100% 精准对齐说话人与时间戳 */
+    uttId?: string;
     origStartSec: number;
     origEndSec: number;
     speaker: string;
@@ -496,6 +525,8 @@ export interface RecapCachedAudioBatch {
   }>;
   keywords: Array<{ word: string; weight: number; speaker?: string }>;
   highlightCandidates: Array<{
+    startUttId?: string;
+    endUttId?: string;
     origStartSec: number;
     origEndSec: number;
     title: string;

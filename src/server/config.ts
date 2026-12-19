@@ -69,6 +69,8 @@ const ConfigSchema = z.object({
       aiApiKey: z.string().default(""),
       aiAudioModel: z.string().default("gpt-6.3-astra"),
       aiSummaryModel: z.string().default(""),
+      summaryReasoningEffort: z.enum(["", "low", "medium", "high"]).default("high"),
+      customGlossary: z.string().default(""),
       botNickname: z.string().default("🎙 AI记录员"),
       retentionDays: z.coerce.number().min(1).max(365).default(30),
       autoStopIdleMinutes: z.coerce.number().min(1).max(180).default(10),
@@ -79,6 +81,8 @@ const ConfigSchema = z.object({
       aiApiKey: "",
       aiAudioModel: "gpt-6.3-astra",
       aiSummaryModel: "",
+      summaryReasoningEffort: "high",
+      customGlossary: "",
       botNickname: "🎙 AI记录员",
       retentionDays: 30,
       autoStopIdleMinutes: 10,
@@ -139,6 +143,17 @@ function loadBaseConfig(): AppConfig {
   if (process.env.RECAP_AI_API_KEY !== undefined) parsed.recap.aiApiKey = process.env.RECAP_AI_API_KEY;
   if (process.env.RECAP_AI_AUDIO_MODEL) parsed.recap.aiAudioModel = process.env.RECAP_AI_AUDIO_MODEL;
   if (process.env.RECAP_AI_SUMMARY_MODEL !== undefined) parsed.recap.aiSummaryModel = process.env.RECAP_AI_SUMMARY_MODEL;
+  if (
+    process.env.RECAP_SUMMARY_REASONING_EFFORT === "" ||
+    process.env.RECAP_SUMMARY_REASONING_EFFORT === "low" ||
+    process.env.RECAP_SUMMARY_REASONING_EFFORT === "medium" ||
+    process.env.RECAP_SUMMARY_REASONING_EFFORT === "high"
+  ) {
+    parsed.recap.summaryReasoningEffort = process.env.RECAP_SUMMARY_REASONING_EFFORT;
+  }
+  if (process.env.RECAP_CUSTOM_GLOSSARY !== undefined) {
+    parsed.recap.customGlossary = process.env.RECAP_CUSTOM_GLOSSARY;
+  }
   if (process.env.RECAP_BOT_NICKNAME) parsed.recap.botNickname = process.env.RECAP_BOT_NICKNAME;
   if (process.env.RECAP_RETENTION_DAYS) parsed.recap.retentionDays = Number(process.env.RECAP_RETENTION_DAYS);
   if (process.env.RECAP_IDLE_STOP_MINUTES) parsed.recap.autoStopIdleMinutes = Number(process.env.RECAP_IDLE_STOP_MINUTES);
@@ -186,6 +201,14 @@ export async function getRuntimeSettings() {
       s.recapAiAudioModel ||
       baseConfig.recap.aiAudioModel ||
       "gpt-6.3-astra",
+    recapSummaryReasoningEffort:
+      (s.recapSummaryReasoningEffort !== undefined
+        ? s.recapSummaryReasoningEffort
+        : baseConfig.recap.summaryReasoningEffort) as "" | "low" | "medium" | "high",
+    recapCustomGlossary:
+      s.recapCustomGlossary !== undefined
+        ? s.recapCustomGlossary
+        : baseConfig.recap.customGlossary,
     recapBotNickname: s.recapBotNickname || baseConfig.recap.botNickname || "🎙 AI记录员",
     recapRetentionDays: s.recapRetentionDays ?? baseConfig.recap.retentionDays,
   };
@@ -216,6 +239,8 @@ export async function getPublicSettings(): Promise<MusicSettingsPublic> {
     recapAiApiKeyHint: maskSecret(r.recapAiApiKey),
     recapAiAudioModel: r.recapAiAudioModel,
     recapAiSummaryModel: r.recapAiSummaryModel,
+    recapSummaryReasoningEffort: r.recapSummaryReasoningEffort,
+    recapCustomGlossary: r.recapCustomGlossary,
     recapBotNickname: r.recapBotNickname,
     recapRetentionDays: r.recapRetentionDays,
   };

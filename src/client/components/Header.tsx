@@ -32,8 +32,11 @@ export default function Header({
             <Music2 className="w-5 h-5 text-blue-300" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-lg font-bold tracking-tight truncate">TeamSpeak 3 音乐与语音台</h1>
-            <p className="text-xs text-slate-400 truncate">
+            <h1 className="text-base sm:text-lg font-bold tracking-tight truncate">
+              <span className="sm:hidden">TS3 语音台</span>
+              <span className="hidden sm:inline">TeamSpeak 3 音乐与语音台</span>
+            </h1>
+            <p className="hidden sm:block text-xs text-slate-400 truncate">
               网页低延迟双向语音 · 多音源点歌 · 音效板 · 个人身份聊天
             </p>
           </div>

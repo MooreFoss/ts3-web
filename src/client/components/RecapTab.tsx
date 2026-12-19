@@ -184,9 +184,12 @@ export default function RecapTab({
   });
   const [subTab, setSubTab] = useState<RecapSubTab>("report");
   const [showLiveDrafts, setShowLiveDrafts] = useState(false);
-  const [showEventAnchors, setShowEventAnchors] = useState(false);
   const [viewDailyKey, setViewDailyKey] = useState<string | null>(null);
   const [showAiDetails, setShowAiDetails] = useState(false);
+  const [stickyDismissed, setStickyDismissed] = useState(false);
+  const [followPlayback, setFollowPlayback] = useState(true);
+  const [showEventAnchors, setShowEventAnchors] = useState(false);
+  const transcriptSectionRef = useRef<HTMLDivElement | null>(null);
 
   // 历史记录抽屉
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
@@ -231,7 +234,7 @@ export default function RecapTab({
   const [muted, setMuted] = useState(false);
   const [mainPlayerInView, setMainPlayerInView] = useState(true);
   const [resumePromptSec, setResumePromptSec] = useState<number | null>(null);
-  const pendingSeekSecRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<{ sessionId: string; offsetSec: number } | null>(null);
   const lastSavedPosAtRef = useRef(0);
 
   // 剪辑面板 + 保存前选区试听
@@ -274,12 +277,16 @@ export default function RecapTab({
     setTranscriptQuery("");
     setTranscriptSpeaker("__all__");
     setTranscriptEmotion("__all__");
-    setTranscriptLimit(80);
+    setTranscriptLimit(60);
     setActiveMatchIdx(0);
     setHlCategoryFilter("all");
-    setClipPanelState((prev) => ({ ...prev, open: false }));
+    setClipPanelState({ open: false, startSec: 0, endSec: 15, title: "" });
     setPreviewRange(null);
+    if (pendingSeekRef.current && pendingSeekRef.current.sessionId !== selectedId) {
+      pendingSeekRef.current = null;
+    }
     setEditingTitle(false);
+    setStickyDismissed(false);
     setMainPlaying(false);
     setMainAudioError(null);
     setAudioCurrentTime(0);
@@ -448,6 +455,26 @@ export default function RecapTab({
     return list;
   }, [safeDetail]);
 
+  // 相对显著度冠军计算（避免全员都贴“爱抢话”导致标签通货膨胀失去意义）
+  const relativeLeaders = useMemo(() => {
+    const stats = safeDetail?.speakerStats || [];
+    if (stats.length === 0) {
+      return { topOverlapper: null as string | null, topClipper: null as string | null };
+    }
+    const byOverlap = [...stats].sort((a, b) => b.overlapCount - a.overlapCount);
+    const medianOverlap = byOverlap[Math.floor(byOverlap.length / 2)]?.overlapCount ?? 0;
+    const topOverlapper =
+      byOverlap[0] &&
+      byOverlap[0].overlapCount >= 20 &&
+      (stats.length === 1 || byOverlap[0].overlapCount >= medianOverlap * 1.12)
+        ? byOverlap[0].speaker
+        : null;
+
+    const byClip = [...stats].sort((a, b) => b.clippingCount - a.clippingCount);
+    const topClipper = byClip[0] && byClip[0].clippingCount >= 5 ? byClip[0].speaker : null;
+    return { topOverlapper, topClipper };
+  }, [safeDetail]);
+
   // 合并后的成员列表（发言统计 + AI 个人点评合二为一，不再在成员页重复展示两遍）
   const mergedMembers = useMemo(() => {
     if (!safeDetail) return [];
@@ -498,6 +525,21 @@ export default function RecapTab({
     return hit ? `${hit.speaker}: ${hit.text}` : null;
   }, [safeDetail, audioCurrentTime]);
 
+  const hasActiveTranscriptFilter = Boolean(
+    transcriptQuery.trim() || transcriptSpeaker !== "__all__" || transcriptEmotion !== "__all__"
+  );
+
+  // 播放时自动展开并定位当前播放的那一句（仅当在原声检索页且开启跟随模式、无搜索筛选时生效）
+  useEffect(() => {
+    if (subTab !== "audio" || !mainPlaying || !followPlayback || hasActiveTranscriptFilter) return;
+    const curIdx = filteredUtterances.findIndex(
+      (u) => audioCurrentTime >= u.startSec - 0.3 && audioCurrentTime <= u.endSec + 0.5
+    );
+    if (curIdx >= 0 && curIdx >= transcriptLimit - 5) {
+      setTranscriptLimit(Math.min(filteredUtterances.length, curIdx + 30));
+    }
+  }, [subTab, mainPlaying, followPlayback, hasActiveTranscriptFilter, filteredUtterances, audioCurrentTime, transcriptLimit]);
+
   const effectiveDuration = Math.max(1, realAudioDuration || safeDetail?.durationSec || 1);
 
   // ===== 统一主播放器控制 =====
@@ -514,6 +556,7 @@ export default function RecapTab({
         setHlPlaying(false);
       }
       setPreviewRange(null);
+      setStickyDismissed(false);
       const clamped = Math.max(0, Math.min(effectiveDuration, sec));
       el.currentTime = clamped;
       setAudioCurrentTime(clamped);
@@ -536,6 +579,7 @@ export default function RecapTab({
       }
       setMainAudioError(null);
       setResumePromptSec(null);
+      setStickyDismissed(false);
       el.play().catch(() => setMainAudioError("音频播放失败，请检查网络连接"));
     } else {
       setPreviewRange(null);
@@ -576,9 +620,9 @@ export default function RecapTab({
       const end =
         defaultEndSec !== undefined
           ? Math.min(effectiveDuration, Math.max(start + 1.5, Number(defaultEndSec.toFixed(1))))
-          : Math.min(effectiveDuration, Number((start + 12).toFixed(1)));
+          : Math.min(effectiveDuration, Number((start + 15).toFixed(1)));
+      // 以浮层打开点选句子剪辑面板，留在当前页面不踢走上下文！
       setClipPanelState({ open: true, startSec: start, endSec: end, title: defaultTitle });
-      setSubTab("highlights");
     },
     [safeDetail?.audioAvailable, effectiveDuration]
   );
@@ -647,16 +691,14 @@ export default function RecapTab({
           ...p,
           open: true,
           startSec: Number(audioCurrentTime.toFixed(1)),
-          endSec: Math.max(p.endSec, Math.min(effectiveDuration, Number((audioCurrentTime + 10).toFixed(1)))),
+          endSec: Math.max(p.endSec, Math.min(effectiveDuration, Number((audioCurrentTime + 12).toFixed(1)))),
         }));
-        setSubTab("highlights");
       } else if (e.key === "o" || e.key === "O") {
         setClipPanelState((p) => ({
           ...p,
           open: true,
           endSec: Number(audioCurrentTime.toFixed(1)),
         }));
-        setSubTab("highlights");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -730,19 +772,33 @@ export default function RecapTab({
     onDeleteHighlight(sessionId, hl.id);
   };
 
+  const scrollToTranscript = () => {
+    setTimeout(() => {
+      transcriptSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+  };
+
   const handleWordClick = (word: string, explicitSpeaker?: string) => {
+    const targetSp = explicitSpeaker || (wordFilterSpeaker === "__all__" ? "__all__" : wordFilterSpeaker);
     setTranscriptQuery(word);
-    setTranscriptSpeaker(explicitSpeaker || (wordFilterSpeaker === "__all__" ? "__all__" : wordFilterSpeaker));
+    setTranscriptSpeaker(targetSp);
     setTranscriptEmotion("__all__");
     setActiveMatchIdx(0);
-    setTranscriptLimit(80);
+    setTranscriptLimit(60);
     setSubTab("audio");
+    scrollToTranscript();
+    toast.info(`已筛选原声关键词「${word}」${targetSp !== "__all__" ? ` (${targetSp})` : ""}`);
   };
 
   const handleEmotionFilterClick = (key: RecapEmotionKey) => {
-    setTranscriptEmotion((prev) => (prev === key ? "__all__" : key));
-    setTranscriptLimit(80);
+    const next = transcriptEmotion === key ? "__all__" : key;
+    setTranscriptEmotion(next);
+    setTranscriptLimit(60);
     setSubTab("audio");
+    scrollToTranscript();
+    if (next !== "__all__") {
+      toast.info(`已按「${EMOTION_META[next].label}」筛选原声对话`);
+    }
   };
 
   const handleStopRecordingClick = async () => {
@@ -758,7 +814,7 @@ export default function RecapTab({
     if (selectedId === sessionId) {
       seekMainAudio(offsetSec, true);
     } else {
-      pendingSeekSecRef.current = offsetSec;
+      pendingSeekRef.current = { sessionId, offsetSec };
       onSelectSession(sessionId);
     }
   };
@@ -795,12 +851,84 @@ export default function RecapTab({
     : 0;
   const cachedTotalBatches = safeDetail?.aiBatchCache?.totalBatches || 0;
 
-  // 是否展示吸底迷你播放器：主播放器不在视野（或当前不在「录音与检索」分区）且已经开始播放/有当前进度
+  // 是否展示吸底迷你播放器：主播放器不在视野（或当前不在「原声检索」分区）且已播放/有进度且未被用户手动关闭
   const showStickyPlayer =
     Boolean(safeDetail?.audioAvailable) &&
     !viewDailyKey &&
+    !stickyDismissed &&
     (subTab !== "audio" || !mainPlayerInView) &&
     (mainPlaying || audioCurrentTime > 0);
+
+  /** 将文中的 [MM:SS] 或 [H:MM:SS] 渲染为可点击直跳原声的小胶囊 */
+  const renderProseWithTimestamps = (rawText: string, keyPrefix: string) => {
+    return rawText
+      .split(/\r?\n/)
+      .map((rawLine) => rawLine.trim())
+      .filter(Boolean)
+      .map((line, lineIdx) => {
+        const headingMatch = line.match(/^#{2,4}\s+(.+)$/);
+        if (headingMatch) {
+          return (
+            <h4
+              key={`${keyPrefix}-h-${lineIdx}`}
+              className="text-xs sm:text-sm font-semibold text-sky-200 pt-2 first:pt-0 flex items-center gap-1.5"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-sky-400/80 shrink-0" />
+              <span>{headingMatch[1].trim()}</span>
+            </h4>
+          );
+        }
+        const tokenRegex = /[\[【](\d{1,2}:\d{2}(?::\d{2})?)[\]】]/g;
+        const nodes: React.ReactNode[] = [];
+        let lastPos = 0;
+        let m: RegExpExecArray | null;
+        while ((m = tokenRegex.exec(line)) !== null) {
+          if (m.index > lastPos) nodes.push(line.slice(lastPos, m.index));
+          const clockStr = m[1];
+          const sec = parseClockTokenToSec(clockStr);
+          if (sec !== null && sec <= effectiveDuration + 10) {
+            const clampedSec = Math.min(effectiveDuration, sec);
+            const isNearNow = mainPlaying && Math.abs(audioCurrentTime - clampedSec) <= 8;
+            nodes.push(
+              safeDetail?.audioAvailable ? (
+                <button
+                  key={`${keyPrefix}-${lineIdx}-${m.index}`}
+                  type="button"
+                  onClick={() => seekMainAudio(clampedSec, true)}
+                  className={`inline-flex items-center gap-0.5 mx-1 px-1.5 py-0.5 rounded-md font-mono text-[11px] align-baseline border transition-colors ${
+                    isNearNow
+                      ? "bg-sky-400/30 border-sky-300/60 text-white"
+                      : "bg-sky-500/15 hover:bg-sky-500/30 border-sky-400/25 text-sky-200"
+                  }`}
+                  title={`点击从 ${clockStr} 听原声`}
+                >
+                  ▶ {clockStr}
+                </button>
+              ) : (
+                <span
+                  key={`${keyPrefix}-${lineIdx}-${m.index}`}
+                  className="inline-block mx-1 px-1.5 py-0.5 rounded-md font-mono text-[11px] bg-white/6 text-slate-400"
+                >
+                  {clockStr}
+                </span>
+              )
+            );
+          } else {
+            nodes.push(m[0]);
+          }
+          lastPos = m.index + m[0].length;
+        }
+        if (lastPos < line.length) nodes.push(line.slice(lastPos));
+        return (
+          <p
+            key={`${keyPrefix}-p-${lineIdx}`}
+            className="text-[14px] text-slate-200 leading-7 tracking-[0.01em]"
+          >
+            {nodes}
+          </p>
+        );
+      });
+  };
 
   const visibleHighlights = useMemo(() => {
     if (!safeDetail) return [];
@@ -809,7 +937,7 @@ export default function RecapTab({
   }, [safeDetail, hlCategoryFilter]);
 
   return (
-    <div className={`p-4 sm:p-5 space-y-4 ${showStickyPlayer ? "pb-20" : ""}`}>
+    <div className={`p-3.5 sm:p-5 space-y-3.5 ${showStickyPlayer ? "pb-32 sm:pb-32" : ""}`}>
       {/* 常驻主完整录音 <audio>（跨 4 分区无缝续播，绝不中断） */}
       {safeDetail?.audioAvailable && (
         <audio
@@ -824,12 +952,19 @@ export default function RecapTab({
             el.playbackRate = playbackRate;
             el.volume = volume;
             el.muted = muted;
-            if (pendingSeekSecRef.current !== null) {
-              const target = Math.max(0, Math.min(el.duration || effectiveDuration, pendingSeekSecRef.current));
-              pendingSeekSecRef.current = null;
-              el.currentTime = target;
-              setAudioCurrentTime(target);
-              el.play().catch(() => {});
+            if (pendingSeekRef.current) {
+              if (pendingSeekRef.current.sessionId === safeDetail.id) {
+                const target = Math.max(
+                  0,
+                  Math.min(el.duration || effectiveDuration, pendingSeekRef.current.offsetSec)
+                );
+                pendingSeekRef.current = null;
+                el.currentTime = target;
+                setAudioCurrentTime(target);
+                el.play().catch(() => {});
+              } else {
+                pendingSeekRef.current = null;
+              }
             }
           }}
           onPlay={() => {
@@ -846,6 +981,7 @@ export default function RecapTab({
           onError={() => {
             setMainPlaying(false);
             setMainBuffering(false);
+            pendingSeekRef.current = null;
             setMainAudioError("完整录音加载失败，请刷新重试");
           }}
           onTimeUpdate={(e) => {
@@ -898,59 +1034,158 @@ export default function RecapTab({
         className="hidden"
       />
 
-      {/* ==================== 1. 顶部紧凑单行录制控制条 ==================== */}
+      {/* ==================== 1. 顶部紧凑合并工具条（日期/场次切换 + 录制开关合一，把首屏空间还给故事！） ==================== */}
       <div
-        className={`rounded-2xl border px-3.5 py-2.5 transition-all ${
+        className={`rounded-2xl border px-3.5 py-2.5 transition-all space-y-2.5 ${
           status.recording
             ? "bg-gradient-to-r from-rose-500/15 via-slate-900/60 to-amber-500/10 border-rose-400/35 shadow-lg shadow-rose-950/30"
-            : "bg-white/[0.04] border-white/10"
+            : "bg-white/[0.03] border-white/10"
         }`}
       >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                status.recording
-                  ? "bg-rose-500/25 text-rose-300 ring-2 ring-rose-400/30"
-                  : "bg-sky-500/15 text-sky-300"
-              }`}
-            >
-              {status.recording ? (
-                <Radio className="w-4 h-4 animate-pulse" />
-              ) : (
-                <AudioLines className="w-4 h-4" />
-              )}
-            </div>
-            <div className="min-w-0 flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-semibold text-white">
-                {status.recording ? `录制中 · ${status.channelName}` : "开黑记录员"}
-              </span>
-              {status.recording ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono bg-rose-500/25 text-rose-200 border border-rose-400/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-ping" />
-                  REC {fmtDur(status.elapsedSec)}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          {/* 左侧：日期与场次切换 / 或录制中实时徽章 */}
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            {status.recording ? (
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold bg-rose-500/25 text-rose-100 border border-rose-400/35">
+                  <Radio className="w-3.5 h-3.5 animate-pulse text-rose-300" />
+                  <span>录制中 · #{status.channelName}</span>
+                  <span className="font-mono text-rose-200">{fmtDur(status.elapsedSec)}</span>
                 </span>
-              ) : (
-                <span className="text-[11px] text-slate-400 hidden md:inline">
-                  手动开关 · 不限时长 · 频道空 10 分钟自动停录
-                </span>
-              )}
-              {!status.aiConfigured && (
+              </div>
+            ) : groupedDays.length > 0 ? (
+              <>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="前一个开黑日"
+                    disabled={activeDayIndex < 0 || activeDayIndex >= groupedDays.length - 1}
+                    onClick={() => {
+                      const older = groupedDays[activeDayIndex + 1];
+                      if (older) {
+                        setViewDailyKey(null);
+                        onSelectSession(older[1][0].id);
+                      }
+                    }}
+                    className="p-1 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-30 text-slate-300"
+                    title="前一个开黑日"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/25 border border-white/8 text-xs font-medium text-white">
+                    <Calendar className="w-3.5 h-3.5 text-sky-300" />
+                    <span>{activeDayKey}</span>
+                    {activeDaySessions.length > 1 && (
+                      <span className="text-[10px] text-slate-400">({activeDaySessions.length} 场)</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="后一个开黑日"
+                    disabled={activeDayIndex <= 0}
+                    onClick={() => {
+                      const newer = groupedDays[activeDayIndex - 1];
+                      if (newer) {
+                        setViewDailyKey(null);
+                        onSelectSession(newer[1][0].id);
+                      }
+                    }}
+                    className="p-1 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-30 text-slate-300"
+                    title="后一个开黑日"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {activeDaySessions.length > 1 && (
+                  <div className="flex items-center gap-1 overflow-x-auto scrollbar-thin">
+                    {activeDaySessions.map((s) => {
+                      const active = !viewDailyKey && selectedId === s.id;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => {
+                            setViewDailyKey(null);
+                            onSelectSession(s.id);
+                          }}
+                          className={`shrink-0 px-2.5 py-1 rounded-lg border text-xs transition-all flex items-center gap-1.5 ${
+                            active
+                              ? "bg-sky-500/22 border-sky-400/45 text-white"
+                              : "bg-black/20 hover:bg-white/[0.06] border-white/8 text-slate-300"
+                          }`}
+                        >
+                          <span className="max-w-[140px] truncate">
+                            {s.starred && <span className="text-amber-300 mr-0.5">★</span>}
+                            {s.title}
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-mono">{fmtDur(s.durationSec)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeDayKey && activeDaySessions.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={generatingDay === activeDayKey || !status.aiConfigured}
+                    onClick={() =>
+                      dailyReportMap.has(activeDayKey)
+                        ? setViewDailyKey(viewDailyKey === activeDayKey ? null : activeDayKey)
+                        : handleGenerateDailyClick(activeDayKey)
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] border flex items-center gap-1 transition-colors ${
+                      viewDailyKey === activeDayKey
+                        ? "bg-amber-500/25 border-amber-400/45 text-amber-100"
+                        : "bg-sky-500/12 hover:bg-sky-500/22 disabled:opacity-40 text-sky-200 border-sky-400/25"
+                    }`}
+                  >
+                    {generatingDay === activeDayKey ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Layers className="w-3 h-3" />
+                    )}
+                    {dailyReportMap.has(activeDayKey) ? "当日总战报" : "合并当日"}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={onJumpToSettings}
-                  className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-400/30"
+                  onClick={() => setShowHistoryDrawer(true)}
+                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/5 hover:bg-white/12 border border-white/10 text-slate-300 hover:text-white flex items-center gap-1 transition-colors"
                 >
-                  未配置 AI Key
+                  <History className="w-3.5 h-3.5 text-sky-300" />
+                  历史 ({sessions.length})
                 </button>
-              )}
-            </div>
+              </>
+            ) : (
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <AudioLines className="w-4 h-4 text-sky-300" />
+                <span className="font-semibold text-white">开黑记录员</span>
+                <span className="text-[11px] text-slate-400 hidden sm:inline">
+                  手动开关 · 不限时长 · 空频道 10 分钟自动停录
+                </span>
+              </div>
+            )}
+
+            {!status.aiConfigured && (
+              <button
+                type="button"
+                onClick={onJumpToSettings}
+                className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-400/30"
+                title="点击去「音源设置」配置 AI 接口地址与 API Key"
+              >
+                未配置 AI Key
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+          {/* 右侧：录制控制区 */}
+          <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
             {!status.recording && (
               <>
-                <div className="w-40">
+                <div className="w-32 sm:w-36">
                   <GlassSelect
                     size="sm"
                     accent="blue"
@@ -978,8 +1213,8 @@ export default function RecapTab({
                     }}
                     title={
                       liveAiOptIn
-                        ? "已开启随录随处理：每满约 8 分钟有效语音发送至 AI 流式听音（产生模型调用费用），停录后自动完成战报"
-                        : "已切换为仅录音模式：只保存本地完整录音与免费声学统计，停录后按需手动生成战报"
+                        ? "已开启随录随处理：每满约 8 分钟有效语音自动后台听音，停录快速出战报"
+                        : "已切换为仅录音模式：只保存本地录音与声学统计，停录后按需手动生成战报"
                     }
                     className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium border flex items-center gap-1 transition-all ${
                       liveAiOptIn
@@ -1005,11 +1240,6 @@ export default function RecapTab({
                         ? "bg-amber-500/20 border-amber-400/35 text-amber-200 hover:bg-amber-500/30"
                         : "bg-white/6 border-white/12 text-slate-300 hover:bg-white/12"
                     }`}
-                    title={
-                      status.liveAiPaused
-                        ? "点击恢复后台派发新的随录听音批次"
-                        : "暂停派发新的后台听音批次（保留已完成缓存并继续录音）"
-                    }
                   >
                     {status.liveAiPaused ? (
                       <>
@@ -1053,8 +1283,8 @@ export default function RecapTab({
                 {status.starting
                   ? "进入频道..."
                   : status.aiConfigured && liveAiOptIn
-                  ? "开始录制并分析"
-                  : "开始仅录音"}
+                  ? "开始录制"
+                  : "仅录音"}
               </button>
             )}
           </div>
@@ -1062,7 +1292,7 @@ export default function RecapTab({
 
         {/* 录制中实时声学条 + 随录随处理进度 + 免费剧情草稿预览 */}
         {status.recording && (
-          <div className="mt-2.5 pt-2.5 border-t border-white/10 space-y-2">
+          <div className="pt-2 border-t border-white/10 space-y-2">
             <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
               <div className="flex items-center gap-2 flex-1 min-w-0">
                 <Volume2 className="w-3.5 h-3.5 text-rose-300 shrink-0" />
@@ -1089,7 +1319,7 @@ export default function RecapTab({
                         ? "bg-slate-500/15 text-slate-300 border-white/15"
                         : "bg-amber-500/15 text-amber-200 border-amber-400/25"
                     }`}
-                    title="每累积满约 8 分钟有效语音即自动后台流式听音，停录后自动完成战报"
+                    title="每累积满一段有效语音即自动后台听音，停录后自动完成战报"
                   >
                     {(status.liveInFlightBatches || 0) > 0 ? (
                       <Loader2 className="w-3 h-3 animate-spin" />
@@ -1098,12 +1328,8 @@ export default function RecapTab({
                     )}
                     <span>
                       已听完 {status.liveProcessedBatches || 0} 段
-                      {(status.liveInFlightBatches || 0) > 0
-                        ? ` · 听音中`
-                        : ""}
-                      {(status.liveFailedBatches || 0) > 0
-                        ? ` · 待补听 ${status.liveFailedBatches}`
-                        : ""}
+                      {(status.liveInFlightBatches || 0) > 0 ? " · 听音中" : ""}
+                      {(status.liveFailedBatches || 0) > 0 ? ` · 待补听 ${status.liveFailedBatches}` : ""}
                       {status.liveAiPaused
                         ? " · 已暂停"
                         : ` · 下一段 ${fmtDur(status.liveQueuedSpeechSec || 0)}/${fmtDur(
@@ -1120,11 +1346,7 @@ export default function RecapTab({
                   >
                     <Sparkles className="w-3 h-3" />
                     <span>已听片段速览 ({status.liveDraftSummaries.length})</span>
-                    {showLiveDrafts ? (
-                      <ChevronUp className="w-3 h-3" />
-                    ) : (
-                      <ChevronDown className="w-3 h-3" />
-                    )}
+                    {showLiveDrafts ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                   </button>
                 )}
                 {status.activeSpeakers.map((sp) => (
@@ -1144,163 +1366,40 @@ export default function RecapTab({
               </div>
             )}
 
-            {/* 录制中免费实时分段剧情草稿（零额外总结 Token） */}
-            {showLiveDrafts &&
-              status.liveDraftSummaries &&
-              status.liveDraftSummaries.length > 0 && (
-                <div className="rounded-xl bg-black/30 border border-white/10 p-3 space-y-2 max-h-56 overflow-y-auto scrollbar-thin">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>今晚分段剧情草稿（已听完批次自动汇总，停录后生成正式分幕战报）</span>
-                  </div>
-                  {status.liveDraftSummaries.map((d) => (
-                    <div
-                      key={d.batchIndex}
-                      className="text-xs rounded-lg bg-white/[0.03] border border-white/6 px-2.5 py-2 space-y-0.5"
-                    >
-                      <div className="flex items-center gap-2 text-[10px] font-mono text-sky-300">
-                        <span>第 {d.batchIndex + 1} 段</span>
-                        <span className="text-slate-400">{d.timeRange}</span>
-                      </div>
-                      <p className="text-slate-200 leading-relaxed">{d.summary}</p>
-                    </div>
-                  ))}
+            {showLiveDrafts && status.liveDraftSummaries && status.liveDraftSummaries.length > 0 && (
+              <div className="rounded-xl bg-black/30 border border-white/10 p-3 space-y-2 max-h-64 overflow-y-auto scrollbar-thin">
+                <div className="text-[11px] text-slate-400">
+                  录制中实时速览（已听完段落自动汇总，停录后整理成完整阶段战报）
                 </div>
-              )}
+                {status.liveDraftSummaries.map((d) => (
+                  <div
+                    key={d.batchIndex}
+                    className="text-xs rounded-lg bg-white/[0.03] border border-white/6 px-2.5 py-2 space-y-1"
+                  >
+                    <div className="flex items-center gap-2 text-[10px] font-mono text-sky-300">
+                      <span>第 {d.batchIndex + 1} 段</span>
+                      <span className="text-slate-400">{d.timeRange}</span>
+                    </div>
+                    <p className="text-slate-200 leading-relaxed">{d.summary}</p>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* ==================== 2. 固定高度的日期切换器 + 当日场次胶囊（存 100 天也不占首屏！） ==================== */}
+      {/* ==================== 2. 主内容区 ==================== */}
       {groupedDays.length === 0 ? (
         <div className="rounded-2xl bg-white/[0.03] border border-dashed border-white/10 py-14 px-6 text-center space-y-2">
           <AudioLines className="w-9 h-9 text-slate-500 mx-auto" />
           <p className="text-sm text-slate-300 font-medium">还没有任何开黑记录</p>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            点击上方「开始记录」让记录员进入开黑频道，结束停录即存完整录音与声学统计，并可随时生成 AI 原声战报与高光剪辑。
+            点击上方「开始录制」让记录员进入开黑频道，停录即存完整录音并生成阶段故事战报与精选高光。
           </p>
         </div>
       ) : (
-        <div className="space-y-4">
-          <div className="rounded-xl bg-white/[0.03] border border-white/8 p-2.5 space-y-2">
-            {/* 第一行：上一天 / 当前开黑日 / 下一天 + 历史抽屉 + 当日合并按钮 */}
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={activeDayIndex < 0 || activeDayIndex >= groupedDays.length - 1}
-                  onClick={() => {
-                    const older = groupedDays[activeDayIndex + 1];
-                    if (older) {
-                      setViewDailyKey(null);
-                      onSelectSession(older[1][0].id);
-                    }
-                  }}
-                  className="p-1 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-30 text-slate-300"
-                  title="前一个开黑日"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-black/25 border border-white/8 text-xs font-medium text-white">
-                  <Calendar className="w-3.5 h-3.5 text-sky-300" />
-                  <span>{activeDayKey} 开黑日</span>
-                  <span className="text-[10px] text-slate-400">({activeDaySessions.length} 场)</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={activeDayIndex <= 0}
-                  onClick={() => {
-                    const newer = groupedDays[activeDayIndex - 1];
-                    if (newer) {
-                      setViewDailyKey(null);
-                      onSelectSession(newer[1][0].id);
-                    }
-                  }}
-                  className="p-1 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-30 text-slate-300"
-                  title="后一个开黑日"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {activeDayKey && (
-                  <button
-                    type="button"
-                    disabled={generatingDay === activeDayKey || !status.aiConfigured}
-                    onClick={() => handleGenerateDailyClick(activeDayKey)}
-                    className="px-2.5 py-1 rounded-lg text-[11px] bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-40 text-sky-200 border border-sky-400/25 flex items-center gap-1 transition-colors"
-                  >
-                    {generatingDay === activeDayKey ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-3 h-3" />
-                    )}
-                    {dailyReportMap.has(activeDayKey) ? "刷新当日总战报" : "生成当日总战报"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowHistoryDrawer(true)}
-                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/6 hover:bg-white/12 border border-white/10 text-slate-200 flex items-center gap-1 transition-colors"
-                >
-                  <History className="w-3.5 h-3.5 text-sky-300" />
-                  历史记录 ({sessions.length})
-                </button>
-              </div>
-            </div>
-
-            {/* 第二行：仅展示当前开黑日的场次胶囊（使用用户真实场次名 title，与 AI 头条解耦） */}
-            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-thin pb-0.5">
-              {activeDaySessions.map((s) => {
-                const active = !viewDailyKey && selectedId === s.id;
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => {
-                      setViewDailyKey(null);
-                      onSelectSession(s.id);
-                    }}
-                    className={`shrink-0 px-3 py-1.5 rounded-xl border text-left transition-all flex items-center gap-2 ${
-                      active
-                        ? "bg-sky-500/20 border-sky-400/45 text-white shadow-sm"
-                        : "bg-black/20 hover:bg-white/[0.06] border-white/8 text-slate-300"
-                    }`}
-                  >
-                    <span className="text-xs font-medium max-w-[180px] truncate">
-                      {s.starred && <span className="text-amber-300 mr-1">★</span>}
-                      {s.title}
-                    </span>
-                    <span className="text-[10px] text-slate-400 font-mono">{fmtDur(s.durationSec)}</span>
-                    {s.aiStatus === "analyzing" && (
-                      <span className="text-[10px] text-sky-300 flex items-center gap-0.5">
-                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                        {s.aiProgress}%
-                      </span>
-                    )}
-                    {s.aiStatus === "done" && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="已生成战报" />
-                    )}
-                  </button>
-                );
-              })}
-
-              {activeDayKey && dailyReportMap.has(activeDayKey) && (
-                <button
-                  type="button"
-                  onClick={() => setViewDailyKey(viewDailyKey === activeDayKey ? null : activeDayKey)}
-                  className={`shrink-0 px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1 transition-all ${
-                    viewDailyKey === activeDayKey
-                      ? "bg-amber-500/25 border-amber-400/45 text-amber-100"
-                      : "bg-amber-500/10 hover:bg-amber-500/18 border-amber-400/25 text-amber-200"
-                  }`}
-                >
-                  <Layers className="w-3 h-3" />
-                  当日总战报
-                </button>
-              )}
-            </div>
-          </div>
+        <div className="space-y-3.5">
 
           {/* ==================== 3A. 当日合并总战报视图 ==================== */}
           {activeDailyReport && (
@@ -1370,6 +1469,7 @@ export default function RecapTab({
                               }}
                               className="text-slate-500 hover:text-white"
                               title="重命名场次"
+                              aria-label="重命名场次"
                             >
                               <Edit3 className="w-3 h-3" />
                             </button>
@@ -1380,6 +1480,13 @@ export default function RecapTab({
                                 minute: "2-digit",
                                 hour12: false,
                               })}
+                              {safeDetail.endedAt
+                                ? ` - ${new Date(safeDetail.endedAt).toLocaleTimeString("zh-CN", {
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                    hour12: false,
+                                  })}`
+                                : ""}
                             </span>
                             <span>·</span>
                             <span>总长 {fmtDur(safeDetail.durationSec)}</span>
@@ -1439,6 +1546,7 @@ export default function RecapTab({
                             href={api.getRecapSessionAudioUrl(safeDetail.id, true)}
                             className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-emerald-300 transition-colors"
                             title="下载完整录音"
+                            aria-label="下载完整录音"
                           >
                             <Download className="w-3.5 h-3.5" />
                           </a>
@@ -1452,6 +1560,7 @@ export default function RecapTab({
                           }}
                           className="p-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 border border-white/10 hover:border-rose-400/30 text-slate-400 hover:text-rose-200 transition-colors"
                           title="删除该场次"
+                          aria-label="删除该场次"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1595,7 +1704,7 @@ export default function RecapTab({
                   </div>
 
                   {/* ==================== 4 分区切换导航 ==================== */}
-                  <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-thin pb-0.5">
+                  <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5">
                     {(
                       [
                         { id: "report" as const, label: "战报", icon: <Crown className="w-3.5 h-3.5" /> },
@@ -1642,316 +1751,467 @@ export default function RecapTab({
                     })}
                   </div>
 
-                  {/* ==================== 分区 1：战报（自然熟人复盘 + 文内可点时间戳 + Top 3 高光） ==================== */}
-                  {subTab === "report" && (
-                    <div className="space-y-4">
-                      {/* 今晚回顾正文（自然分段 + 文内 [MM:SS] 点击直跳原声）& 可选 MVP */}
-                      {safeDetail.aiReport && (
-                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 sm:p-5 space-y-4">
-                          <div className="space-y-2.5">
-                            {safeDetail.aiReport.summary
-                              .split(/\r?\n/)
-                              .map((rawLine) => rawLine.trim())
-                              .filter(Boolean)
-                              .map((line, lineIdx) => {
-                                const headingMatch = line.match(/^#{2,4}\s+(.+)$/);
-                                if (headingMatch) {
-                                  return (
-                                    <h4
-                                      key={lineIdx}
-                                      className="text-xs sm:text-sm font-semibold text-sky-200 pt-2 first:pt-0 flex items-center gap-1.5"
-                                    >
-                                      <span className="w-1.5 h-1.5 rounded-full bg-sky-400/80 shrink-0" />
-                                      <span>{headingMatch[1].trim()}</span>
-                                    </h4>
-                                  );
-                                }
-                                // 解析正文内嵌的 [MM:SS] 或 [H:MM:SS] 时间标记为可点击播放小胶囊
-                                const tokenRegex = /[\[【](\d{1,2}:\d{2}(?::\d{2})?)[\]】]/g;
-                                const nodes: React.ReactNode[] = [];
-                                let lastPos = 0;
-                                let m: RegExpExecArray | null;
-                                while ((m = tokenRegex.exec(line)) !== null) {
-                                  if (m.index > lastPos) {
-                                    nodes.push(line.slice(lastPos, m.index));
-                                  }
-                                  const clockStr = m[1];
-                                  const sec = parseClockTokenToSec(clockStr);
-                                  if (sec !== null && sec <= effectiveDuration + 10) {
-                                    const clampedSec = Math.min(effectiveDuration, sec);
-                                    const isNearNow =
-                                      mainPlaying && Math.abs(audioCurrentTime - clampedSec) <= 8;
-                                    nodes.push(
-                                      safeDetail.audioAvailable ? (
-                                        <button
-                                          key={`${lineIdx}-${m.index}`}
-                                          type="button"
-                                          onClick={() => seekMainAudio(clampedSec, true)}
-                                          className={`inline-flex items-center gap-0.5 mx-1 px-1.5 py-0.5 rounded-md font-mono text-[11px] align-baseline border transition-colors ${
-                                            isNearNow
-                                              ? "bg-sky-400/30 border-sky-300/60 text-white"
-                                              : "bg-sky-500/15 hover:bg-sky-500/30 border-sky-400/25 text-sky-200"
-                                          }`}
-                                          title={`点击从 ${clockStr} 听原声`}
-                                        >
-                                          ▶ {clockStr}
-                                        </button>
-                                      ) : (
-                                        <span
-                                          key={`${lineIdx}-${m.index}`}
-                                          className="inline-block mx-1 px-1.5 py-0.5 rounded-md font-mono text-[11px] bg-white/6 text-slate-400"
-                                        >
-                                          {clockStr}
-                                        </span>
-                                      )
-                                    );
-                                  } else {
-                                    nodes.push(m[0]);
-                                  }
-                                  lastPos = m.index + m[0].length;
-                                }
-                                if (lastPos < line.length) {
-                                  nodes.push(line.slice(lastPos));
-                                }
-                                return (
-                                  <p
-                                    key={lineIdx}
-                                    className="text-sm text-slate-200 leading-7 tracking-[0.01em]"
-                                  >
-                                    {nodes}
-                                  </p>
-                                );
-                              })}
+                  {/* ==================== 分区 1：战报（阶段故事流 + 内嵌可听高光 + MVP 焦点） ==================== */}
+                  {subTab === "report" && (() => {
+                    const chapters = safeDetail.aiReport?.chapters || [];
+                    const hasChapters = chapters.length > 0;
+                    const hlMap = new Map(safeDetail.highlights.map((h) => [h.id, h]));
+                    const assignedHlIds = new Set<string>();
+
+                    // 为每个阶段匹配对应的内嵌高光，避免同一段高光在两个阶段重复出现
+                    const chapterEntries = chapters.map((ch, idx) => {
+                      const matched: RecapHighlight[] = [];
+                      if (ch.highlightIds && ch.highlightIds.length > 0) {
+                        for (const hid of ch.highlightIds) {
+                          const found = hlMap.get(hid);
+                          if (found && !assignedHlIds.has(found.id)) {
+                            assignedHlIds.add(found.id);
+                            matched.push(found);
+                          }
+                        }
+                      }
+                      if (matched.length === 0) {
+                        for (const hl of safeDetail.highlights) {
+                          if (assignedHlIds.has(hl.id)) continue;
+                          if (hl.startSec >= ch.startSec - 15 && hl.startSec <= ch.endSec + 15) {
+                            assignedHlIds.add(hl.id);
+                            matched.push(hl);
+                          }
+                        }
+                      }
+                      return { ch, idx, highlights: matched };
+                    });
+                    const extraHighlights = hasChapters
+                      ? safeDetail.highlights.filter((h) => !assignedHlIds.has(h.id))
+                      : [];
+
+                    const renderEmbeddedHighlight = (hl: RecapHighlight) => {
+                      const cat = CATEGORY_META[hl.category] || CATEGORY_META.moment;
+                      const isCurrent = activeHlId === hl.id;
+                      const isPlaying = isCurrent && hlPlaying;
+                      const hlPct =
+                        isCurrent && hlProgress.dur > 0
+                          ? Math.min(100, (hlProgress.cur / hlProgress.dur) * 100)
+                          : 0;
+                      return (
+                        <div
+                          key={hl.id}
+                          className={`rounded-xl border px-3 py-2.5 transition-colors space-y-2 ${
+                            isCurrent
+                              ? "bg-amber-500/[0.08] border-amber-400/35"
+                              : "bg-black/30 border-white/8 hover:border-white/15"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() => togglePlayHighlight(safeDetail.id, hl)}
+                              aria-label={isPlaying ? `暂停高光 ${hl.title}` : `试听高光 ${hl.title}`}
+                              className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                                isPlaying
+                                  ? "bg-amber-400 text-slate-950"
+                                  : "bg-white/10 hover:bg-amber-400/25 text-white"
+                              }`}
+                            >
+                              {isPlaying ? (
+                                <Pause className="w-3.5 h-3.5" />
+                              ) : (
+                                <Play className="w-3.5 h-3.5 ml-0.5" />
+                              )}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className={`text-[10px] px-1.5 py-0.2 rounded-full border shrink-0 ${cat.color}`}>
+                                  {cat.label}
+                                </span>
+                                <span className="text-xs font-semibold text-white truncate">
+                                  {hl.title}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!safeDetail.audioAvailable}
+                                  onClick={() => seekMainAudio(hl.startSec, true)}
+                                  className="text-[10px] font-mono text-sky-300/90 hover:text-sky-200 disabled:opacity-45 shrink-0"
+                                  title="在完整录音里听前后文"
+                                >
+                                  {fmtDur(hl.startSec)} · {Math.round(hl.durationSec)}s
+                                </button>
+                              </div>
+                              {hl.reason && (
+                                <p className="text-[11px] text-slate-400 leading-relaxed mt-0.5 line-clamp-2">
+                                  {hl.reason}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {safeDetail.audioAvailable && (
+                                <button
+                                  type="button"
+                                  onClick={() => openCustomClipAt(hl.startSec, hl.endSec, hl.title)}
+                                  className="p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200 transition-colors"
+                                  title="微调起止点重新剪辑"
+                                  aria-label={`微调剪辑 ${hl.title}`}
+                                >
+                                  <Scissors className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={Boolean(hl.importedSfxId) || importingSfxId === hl.id}
+                                onClick={() => handleImportSfx(safeDetail.id, hl.id)}
+                                className={`px-2 py-1 rounded-lg text-[11px] flex items-center gap-1 transition-colors ${
+                                  hl.importedSfxId
+                                    ? "bg-emerald-500/18 text-emerald-300"
+                                    : "bg-purple-500/20 hover:bg-purple-500/30 text-purple-200"
+                                }`}
+                              >
+                                {importingSfxId === hl.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : hl.importedSfxId ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <Zap className="w-3 h-3" />
+                                )}
+                                <span className="hidden sm:inline">{hl.importedSfxId ? "已存音效" : "存音效"}</span>
+                              </button>
+                            </div>
                           </div>
 
-                          {/* 仅当 AI 确实认为有出彩 MVP 时才展示，平淡局不硬颁 */}
-                          {safeDetail.aiReport.mvp && safeDetail.aiReport.mvp.speaker && (
-                            <div className="rounded-xl bg-gradient-to-r from-amber-500/14 via-orange-500/8 to-rose-500/12 border border-amber-400/25 p-3 flex items-start gap-3">
-                              <Crown className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-                              <div className="text-xs space-y-0.5">
-                                <div className="text-amber-200 font-semibold">
-                                  今晚焦点：{safeDetail.aiReport.mvp.speaker}
-                                  {safeDetail.aiReport.mvp.title ? ` ·「${safeDetail.aiReport.mvp.title}」` : ""}
+                          {isCurrent && (
+                            <div className="flex items-center gap-2 text-[10px] font-mono text-amber-200 pl-10">
+                              <span>{fmtDur(hlProgress.cur)}</span>
+                              <div
+                                onClick={(e) => seekHighlightBar(e, hl)}
+                                className="flex-1 h-3.5 py-1 cursor-pointer flex items-center"
+                              >
+                                <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                                  <div
+                                    className="h-full bg-amber-400 transition-all duration-100"
+                                    style={{ width: `${hlPct}%` }}
+                                  />
                                 </div>
-                                {safeDetail.aiReport.mvp.reason && (
-                                  <p className="text-amber-100/80 leading-relaxed">
-                                    {safeDetail.aiReport.mvp.reason}
-                                  </p>
-                                )}
                               </div>
+                              <span>{fmtDur(hlProgress.dur || hl.durationSec)}</span>
                             </div>
                           )}
                         </div>
-                      )}
+                      );
+                    };
 
-                      {/* 精选 Top 3 高光速听入口 */}
-                      {safeDetail.highlights.length > 0 && (
-                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-2.5">
-                          <div className="flex items-center justify-between">
-                            <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                              <Sparkles className="w-4 h-4 text-amber-300" />
-                              今晚最值得回听的片段
-                            </h4>
-                            <button
-                              type="button"
-                              onClick={() => setSubTab("highlights")}
-                              className="text-xs text-sky-300 hover:text-sky-200"
-                            >
-                              查看全部 {safeDetail.highlights.length} 段 →
-                            </button>
-                          </div>
-                          <div className="space-y-1.5">
-                            {safeDetail.highlights.slice(0, 3).map((hl) => {
-                              const isCurrent = activeHlId === hl.id;
-                              const isPlaying = isCurrent && hlPlaying;
-                              return (
-                                <div
-                                  key={hl.id}
-                                  className="flex items-center gap-2.5 p-2.5 rounded-xl bg-black/25 border border-white/8 hover:border-white/15 transition-colors"
-                                >
+                    return (
+                      <div className="space-y-4">
+                        {safeDetail.aiReport && hasChapters ? (
+                          <>
+                            {/* 整晚叙事总览（独立于分阶段卡片保留展示，绝不静默丢弃 summary） */}
+                            {safeDetail.aiReport.summary && safeDetail.aiReport.summary.trim() && (
+                              <div className="rounded-2xl bg-gradient-to-br from-sky-500/[0.07] via-white/[0.03] to-indigo-500/[0.05] border border-sky-400/20 p-4 sm:p-5 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <h4 className="text-xs font-semibold text-sky-200 flex items-center gap-1.5">
+                                    <Sparkles className="w-3.5 h-3.5 text-sky-300" />
+                                    整晚回顾总览
+                                  </h4>
+                                  <span className="text-[11px] text-slate-400">
+                                    共 {chapters.length} 个阶段 · {safeDetail.highlights.length} 段高光
+                                  </span>
+                                </div>
+                                <div className="space-y-2">
+                                  {renderProseWithTimestamps(safeDetail.aiReport.summary, "overview")}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 阶段目录速览条：桌面端平铺换行一眼看清全部阶段，移动端流畅横滑无丑陋滚动条 */}
+                            {chapters.length >= 2 && (
+                              <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none sm:overflow-visible sm:flex-wrap pb-0.5">
+                                {chapterEntries.map(({ ch, idx, highlights }) => (
                                   <button
+                                    key={`nav-${idx}`}
                                     type="button"
-                                    onClick={() => togglePlayHighlight(safeDetail.id, hl)}
-                                    className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
-                                      isPlaying
-                                        ? "bg-amber-400 text-slate-950"
-                                        : "bg-white/10 hover:bg-white/18 text-white"
-                                    }`}
+                                    onClick={() => {
+                                      document
+                                        .getElementById(`recap-chapter-${idx}`)
+                                        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                    }}
+                                    className="shrink-0 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-sky-500/15 border border-white/10 hover:border-sky-400/35 text-xs text-slate-200 transition-colors flex items-center gap-1.5"
                                   >
-                                    {isPlaying ? (
-                                      <Pause className="w-3.5 h-3.5" />
-                                    ) : (
-                                      <Play className="w-3.5 h-3.5 ml-0.5" />
+                                    <span className="font-mono text-[10px] text-sky-300">
+                                      {ch.wallTimeRange || fmtDur(ch.startSec)}
+                                    </span>
+                                    <span className="font-medium max-w-[160px] truncate">{ch.title}</span>
+                                    {highlights.length > 0 && (
+                                      <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-200">
+                                        {highlights.length}
+                                      </span>
                                     )}
                                   </button>
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex items-center gap-2">
-                                      <span className="text-xs font-semibold text-white truncate">
-                                        {hl.title}
-                                      </span>
-                                      <span className="text-[10px] font-mono text-slate-400 shrink-0">
-                                        {fmtDur(hl.startSec)} · {Math.round(hl.durationSec)}s
-                                      </span>
-                                    </div>
-                                    <p className="text-[11px] text-slate-400 truncate">{hl.reason}</p>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(hl.importedSfxId) || importingSfxId === hl.id}
-                                    onClick={() => handleImportSfx(safeDetail.id, hl.id)}
-                                    className={`px-2 py-1 rounded-lg text-[11px] shrink-0 flex items-center gap-1 ${
-                                      hl.importedSfxId
-                                        ? "bg-emerald-500/18 text-emerald-300"
-                                        : "bg-purple-500/20 hover:bg-purple-500/30 text-purple-200"
-                                    }`}
-                                  >
-                                    {hl.importedSfxId ? <Check className="w-3 h-3" /> : <Zap className="w-3 h-3" />}
-                                    {hl.importedSfxId ? "已存音效" : "存音效"}
-                                  </button>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
+                                ))}
+                              </div>
+                            )}
 
-                      {/* 关键时间点折叠条（避免与正文重复占屏；展开可精准跳转与一键剪辑） */}
-                      {safeDetail.aiReport && safeDetail.aiReport.events.length > 0 && (
-                        <div className="rounded-2xl bg-white/[0.03] border border-white/8 overflow-hidden">
-                          <button
-                            type="button"
-                            onClick={() => setShowEventAnchors((v) => !v)}
-                            className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs text-slate-300 hover:bg-white/[0.03] transition-colors"
-                          >
-                            <span className="flex items-center gap-1.5 font-medium text-slate-200">
-                              <Activity className="w-3.5 h-3.5 text-sky-300" />
-                              关键时间点速跳 ({safeDetail.aiReport.events.length} 处)
-                            </span>
-                            <span className="flex items-center gap-1 text-[11px] text-slate-400">
-                              {showEventAnchors ? "收起" : "展开定位 / 剪辑"}
-                              {showEventAnchors ? (
-                                <ChevronUp className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              )}
-                            </span>
-                          </button>
-                          {showEventAnchors && (
-                            <div className="px-4 pb-3.5 space-y-1.5 border-t border-white/6 pt-2.5">
-                              {safeDetail.aiReport.events.map((ev, idx) => (
-                                <div
-                                  key={`${ev.offsetSec}-${idx}`}
-                                  className="flex items-start gap-2.5 p-2 rounded-xl bg-black/20 border border-white/5 hover:border-white/12 transition-colors"
+                            {/* 阶段故事流卡片（正文与对应高光直接嵌在一起，读完立刻点听） */}
+                            <div className="space-y-3.5">
+                              {chapterEntries.map(({ ch, idx, highlights }) => (
+                                <section
+                                  id={`recap-chapter-${idx}`}
+                                  key={`chapter-${idx}`}
+                                  className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 sm:p-5 space-y-3.5 scroll-mt-4"
                                 >
-                                  <button
-                                    type="button"
-                                    disabled={!safeDetail.audioAvailable}
-                                    onClick={() => seekMainAudio(ev.offsetSec, true)}
-                                    className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/28 disabled:opacity-40 text-sky-300"
-                                    title={safeDetail.audioAvailable ? "点击从此处听原声" : "完整录音已过期"}
-                                  >
-                                    ▶ {ev.timeLabel}
-                                  </button>
-                                  <div className="min-w-0 flex-1 text-xs">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="font-medium text-white">{ev.title}</span>
-                                      {ev.mood && (
-                                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-white/8 text-slate-300">
-                                          {ev.mood}
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-white/8">
+                                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                                      <span className="text-[11px] font-mono px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/25 text-sky-200 shrink-0">
+                                        {ch.wallTimeRange || `${fmtDur(ch.startSec)} - ${fmtDur(ch.endSec)}`}
+                                      </span>
+                                      <h4 className="text-sm sm:text-base font-bold text-white leading-snug">
+                                        {ch.title}
+                                      </h4>
+                                      {ch.mood && (
+                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/18 text-indigo-200 border border-indigo-400/25">
+                                          {ch.mood}
                                         </span>
                                       )}
                                     </div>
-                                    {ev.description && (
-                                      <p className="text-slate-400 text-[11px] mt-0.5">
-                                        {ev.description}
-                                      </p>
+                                    {safeDetail.audioAvailable && (
+                                      <button
+                                        type="button"
+                                        onClick={() => seekMainAudio(ch.startSec, true)}
+                                        className="self-start sm:self-auto px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-sky-500/20 border border-white/10 text-[11px] text-sky-200 flex items-center gap-1 shrink-0 transition-colors"
+                                        title={`从 ${fmtDur(ch.startSec)} 开始听这一段原声`}
+                                      >
+                                        <Play className="w-3 h-3" />
+                                        从此听 ({fmtDur(ch.startSec)})
+                                      </button>
                                     )}
                                   </div>
-                                  {safeDetail.audioAvailable && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        openCustomClipAt(
-                                          Math.max(0, ev.offsetSec - 2),
-                                          ev.offsetSec + 12,
-                                          ev.title
-                                        )
-                                      }
-                                      className="shrink-0 p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200"
-                                      title="把这一段剪成高光"
-                                    >
-                                      <Scissors className="w-3.5 h-3.5" />
-                                    </button>
+
+                                  <div className="space-y-2.5">
+                                    {renderProseWithTimestamps(ch.summary, `ch-${idx}`)}
+                                  </div>
+
+                                  {ch.highlightNote && (
+                                    <div className="text-xs text-sky-200/90 bg-sky-500/[0.08] border border-sky-400/20 rounded-xl px-3 py-2 flex items-start gap-2">
+                                      <Sparkles className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5" />
+                                      <span className="leading-relaxed">{ch.highlightNote}</span>
+                                    </div>
                                   )}
-                                </div>
+
+                                  {highlights.length > 0 && (
+                                    <div className="pt-1 space-y-2">
+                                      <div className="text-[11px] text-amber-200/80 font-medium flex items-center gap-1.5">
+                                        <Sparkles className="w-3 h-3 text-amber-300" />
+                                        本段名场面原声 ({highlights.length})
+                                      </div>
+                                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-2">
+                                        {highlights.map((hl) => renderEmbeddedHighlight(hl))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </section>
                               ))}
                             </div>
-                          )}
-                        </div>
-                      )}
 
-                      {/* 未生成战报时直接在首屏提供完整录音快捷播放入口 */}
-                      {!safeDetail.aiReport && safeDetail.audioAvailable && (
-                        <RecapAudioPlayer
-                          sessionId={safeDetail.id}
-                          durationSec={effectiveDuration}
-                          currentTimeSec={audioCurrentTime}
-                          playing={mainPlaying}
-                          buffering={mainBuffering}
-                          audioError={mainAudioError}
-                          playbackRate={playbackRate}
-                          volume={volume}
-                          muted={muted}
-                          highlights={safeDetail.highlights}
-                          resumePromptSec={resumePromptSec}
-                          onTogglePlay={toggleMainPlay}
-                          onSeek={seekMainAudio}
-                          onSkip={skipMain}
-                          onCycleRate={cycleRate}
-                          onVolumeChange={(v) => {
-                            setVolume(v);
-                            setMuted(v === 0);
-                          }}
-                          onToggleMute={() => setMuted((m) => !m)}
-                          onOpenCustomClip={(sec) => openCustomClipAt(sec)}
-                          onResumeSaved={() => {
-                            if (resumePromptSec !== null) seekMainAudio(resumePromptSec, true);
-                          }}
-                          onDismissResume={() => setResumePromptSec(null)}
-                          onVisibilityChange={setMainPlayerInView}
-                        />
-                      )}
-                    </div>
-                  )}
+                            {/* 未归入特定阶段的额外高光（含用户手动剪辑） */}
+                            {extraHighlights.length > 0 && (
+                              <div className="rounded-2xl bg-white/[0.03] border border-white/10 p-4 space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                  <h4 className="text-xs sm:text-sm font-semibold text-white flex items-center gap-1.5">
+                                    <Scissors className="w-3.5 h-3.5 text-amber-300" />
+                                    更多精选与手动剪辑 ({extraHighlights.length})
+                                  </h4>
+                                  <button
+                                    type="button"
+                                    onClick={() => setSubTab("highlights")}
+                                    className="text-xs text-sky-300 hover:text-sky-200"
+                                  >
+                                    进入高光墙 →
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-1 xl:grid-cols-2 gap-2">
+                                  {extraHighlights.map((hl) => renderEmbeddedHighlight(hl))}
+                                </div>
+                              </div>
+                            )}
 
-                  {/* ==================== 分区 2：高光（全部高光 + 手动剪辑试听 + 存音效板） ==================== */}
+                            {/* 仅当 AI 确实认为有出彩 MVP 时才展示 */}
+                            {safeDetail.aiReport.mvp && safeDetail.aiReport.mvp.speaker && (
+                              <div className="rounded-2xl bg-gradient-to-r from-amber-500/14 via-orange-500/8 to-rose-500/12 border border-amber-400/25 p-4 flex items-start gap-3">
+                                <Crown className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                                <div className="text-xs space-y-1">
+                                  <div className="text-amber-200 font-semibold">
+                                    今晚焦点：{safeDetail.aiReport.mvp.speaker}
+                                    {safeDetail.aiReport.mvp.title ? ` ·「${safeDetail.aiReport.mvp.title}」` : ""}
+                                  </div>
+                                  {safeDetail.aiReport.mvp.reason && (
+                                    <p className="text-amber-100/85 leading-relaxed">
+                                      {safeDetail.aiReport.mvp.reason}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {/* 旧版无 chapters 数据的优雅兼容视图 */}
+                            {safeDetail.aiReport && (
+                              <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 sm:p-5 space-y-4">
+                                <div className="space-y-2.5">
+                                  {renderProseWithTimestamps(safeDetail.aiReport.summary, "legacy")}
+                                </div>
+                                {safeDetail.aiReport.mvp && safeDetail.aiReport.mvp.speaker && (
+                                  <div className="rounded-xl bg-gradient-to-r from-amber-500/14 via-orange-500/8 to-rose-500/12 border border-amber-400/25 p-3 flex items-start gap-3">
+                                    <Crown className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                                    <div className="text-xs space-y-0.5">
+                                      <div className="text-amber-200 font-semibold">
+                                        今晚焦点：{safeDetail.aiReport.mvp.speaker}
+                                        {safeDetail.aiReport.mvp.title ? ` ·「${safeDetail.aiReport.mvp.title}」` : ""}
+                                      </div>
+                                      {safeDetail.aiReport.mvp.reason && (
+                                        <p className="text-amber-100/80 leading-relaxed">
+                                          {safeDetail.aiReport.mvp.reason}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {safeDetail.highlights.length > 0 && (
+                              <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                  <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
+                                    <Sparkles className="w-4 h-4 text-amber-300" />
+                                    今晚最值得回听的片段
+                                  </h4>
+                                  <button
+                                    type="button"
+                                    onClick={() => setSubTab("highlights")}
+                                    className="text-xs text-sky-300 hover:text-sky-200"
+                                  >
+                                    查看全部 {safeDetail.highlights.length} 段 →
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-1 xl:grid-cols-2 gap-2">
+                                  {safeDetail.highlights.slice(0, 4).map((hl) => renderEmbeddedHighlight(hl))}
+                                </div>
+                              </div>
+                            )}
+
+                            {safeDetail.aiReport && safeDetail.aiReport.events.length > 0 && (
+                              <div className="rounded-2xl bg-white/[0.03] border border-white/8 overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowEventAnchors((v) => !v)}
+                                  className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs text-slate-300 hover:bg-white/[0.03] transition-colors"
+                                >
+                                  <span className="flex items-center gap-1.5 font-medium text-slate-200">
+                                    <Activity className="w-3.5 h-3.5 text-sky-300" />
+                                    关键时间点速跳 ({safeDetail.aiReport.events.length} 处)
+                                  </span>
+                                  <span className="flex items-center gap-1 text-[11px] text-slate-400">
+                                    {showEventAnchors ? "收起" : "展开定位 / 剪辑"}
+                                    {showEventAnchors ? (
+                                      <ChevronUp className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    )}
+                                  </span>
+                                </button>
+                                {showEventAnchors && (
+                                  <div className="px-4 pb-3.5 space-y-1.5 border-t border-white/6 pt-2.5">
+                                    {safeDetail.aiReport.events.map((ev, idx) => (
+                                      <div
+                                        key={`${ev.offsetSec}-${idx}`}
+                                        className="flex items-start gap-2.5 p-2 rounded-xl bg-black/20 border border-white/5 hover:border-white/12 transition-colors"
+                                      >
+                                        <button
+                                          type="button"
+                                          disabled={!safeDetail.audioAvailable}
+                                          onClick={() => seekMainAudio(ev.offsetSec, true)}
+                                          className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/28 disabled:opacity-40 text-sky-300"
+                                          title={safeDetail.audioAvailable ? "点击从此处听原声" : "完整录音已过期"}
+                                        >
+                                          ▶ {ev.timeLabel}
+                                        </button>
+                                        <div className="min-w-0 flex-1 text-xs">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <span className="font-medium text-white">{ev.title}</span>
+                                            {ev.mood && (
+                                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-white/8 text-slate-300">
+                                                {ev.mood}
+                                              </span>
+                                            )}
+                                          </div>
+                                          {ev.description && (
+                                            <p className="text-slate-400 text-[11px] mt-0.5">
+                                              {ev.description}
+                                            </p>
+                                          )}
+                                        </div>
+                                        {safeDetail.audioAvailable && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              openCustomClipAt(
+                                                Math.max(0, ev.offsetSec - 2),
+                                                ev.offsetSec + 12,
+                                                ev.title
+                                              )
+                                            }
+                                            className="shrink-0 p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200"
+                                            title="把这一段剪成高光"
+                                            aria-label={`剪辑事件 ${ev.title}`}
+                                          >
+                                            <Scissors className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {/* 未生成战报时直接在首屏提供完整录音快捷播放入口 */}
+                        {!safeDetail.aiReport && safeDetail.audioAvailable && (
+                          <RecapAudioPlayer
+                            sessionId={safeDetail.id}
+                            durationSec={effectiveDuration}
+                            currentTimeSec={audioCurrentTime}
+                            playing={mainPlaying}
+                            buffering={mainBuffering}
+                            audioError={mainAudioError}
+                            playbackRate={playbackRate}
+                            volume={volume}
+                            muted={muted}
+                            highlights={safeDetail.highlights}
+                            resumePromptSec={resumePromptSec}
+                            onTogglePlay={toggleMainPlay}
+                            onSeek={seekMainAudio}
+                            onSkip={skipMain}
+                            onCycleRate={cycleRate}
+                            onVolumeChange={(v) => {
+                              setVolume(v);
+                              setMuted(v === 0);
+                            }}
+                            onToggleMute={() => setMuted((m) => !m)}
+                            onOpenCustomClip={(sec) => openCustomClipAt(sec)}
+                            onResumeSaved={() => {
+                              if (resumePromptSec !== null) seekMainAudio(resumePromptSec, true);
+                            }}
+                            onDismissResume={() => setResumePromptSec(null)}
+                            onVisibilityChange={setMainPlayerInView}
+                          />
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* ==================== 分区 2：高光（宽屏高光墙 + 浮层点选句子剪辑 + 存音效板） ==================== */}
                   {subTab === "highlights" && (
                     <div className="space-y-4">
-                      {/* 内联手动剪辑与选区试听面板 */}
-                      {clipPanelState.open && safeDetail.audioAvailable && (
-                        <RecapClipPanel
-                          durationSec={effectiveDuration}
-                          currentTimeSec={audioCurrentTime}
-                          initialStartSec={clipPanelState.startSec}
-                          initialEndSec={clipPanelState.endSec}
-                          initialTitle={clipPanelState.title}
-                          previewing={Boolean(previewRange) && mainPlaying}
-                          previewLoop={Boolean(previewRange?.loop)}
-                          onStartPreview={startClipPreview}
-                          onStopPreview={stopClipPreview}
-                          onSave={async (payload) => {
-                            const created = await onCreateCustomHighlight(safeDetail.id, payload);
-                            if (created) {
-                              setJustCreatedHlId(created.id);
-                              setTimeout(() => setJustCreatedHlId(null), 3500);
-                              return true;
-                            }
-                            return false;
-                          }}
-                          onClose={() => setClipPanelState((p) => ({ ...p, open: false }))}
-                        />
-                      )}
-
                       <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -1986,24 +2246,24 @@ export default function RecapTab({
                             })}
                           </div>
 
-                          {safeDetail.audioAvailable && !clipPanelState.open && (
+                          {safeDetail.audioAvailable && (
                             <button
                               type="button"
                               onClick={() => openCustomClipAt(audioCurrentTime)}
                               className="px-3 py-1.5 rounded-xl bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/35 text-amber-200 text-xs font-medium flex items-center gap-1"
                             >
                               <Plus className="w-3.5 h-3.5" />
-                              手动剪一段高光
+                              点选句子剪一段
                             </button>
                           )}
                         </div>
 
                         {visibleHighlights.length === 0 ? (
                           <div className="text-xs text-slate-500 bg-black/20 rounded-xl py-8 text-center border border-dashed border-white/10">
-                            当前没有高光片段：可点击「手动剪一段高光」自由截取，或在「战报」中生成 AI 原声分析自动剪辑
+                            当前没有高光片段：可点击「点选句子剪一段」自由截取，或在「战报」中生成 AI 原声分析自动剪辑
                           </div>
                         ) : (
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                             {visibleHighlights.map((hl) => {
                               const cat = CATEGORY_META[hl.category] || CATEGORY_META.moment;
                               const isCurrent = activeHlId === hl.id;
@@ -2020,6 +2280,8 @@ export default function RecapTab({
                                   className={`rounded-xl bg-black/25 border p-3.5 space-y-2.5 flex flex-col justify-between transition-all ${
                                     isNew
                                       ? "border-amber-400 ring-2 ring-amber-400/35"
+                                      : isCurrent
+                                      ? "border-amber-400/40 bg-amber-500/[0.06]"
                                       : "border-white/10"
                                   }`}
                                 >
@@ -2067,9 +2329,9 @@ export default function RecapTab({
                                       <span>{fmtDur(hlProgress.cur)}</span>
                                       <div
                                         onClick={(e) => seekHighlightBar(e, hl)}
-                                        className="flex-1 h-2 py-0.5 cursor-pointer flex items-center"
+                                        className="flex-1 h-3.5 py-1 cursor-pointer flex items-center"
                                       >
-                                        <div className="w-full h-1.5 rounded-full bg-white/12 overflow-hidden">
+                                        <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
                                           <div
                                             className="h-full bg-amber-400 transition-all duration-100"
                                             style={{ width: `${hlPct}%` }}
@@ -2097,9 +2359,22 @@ export default function RecapTab({
                                       )}
                                       {isPlaying ? "暂停" : isCurrent && hlProgress.cur > 0 ? "继续" : "试听"}
                                     </button>
+                                    {safeDetail.audioAvailable && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openCustomClipAt(hl.startSec, hl.endSec, hl.title)}
+                                        className="p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200 transition-colors"
+                                        title="微调起止时间另剪一段"
+                                        aria-label={`微调剪辑 ${hl.title}`}
+                                      >
+                                        <Scissors className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                     <a
                                       href={api.getRecapHighlightAudioUrl(safeDetail.id, hl.id, true)}
-                                      className="px-2 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 text-slate-300 flex items-center gap-1"
+                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 flex items-center"
+                                      title="下载该段高光 MP3"
+                                      aria-label={`下载高光 ${hl.title}`}
                                     >
                                       <Download className="w-3.5 h-3.5" />
                                     </a>
@@ -2120,13 +2395,14 @@ export default function RecapTab({
                                       ) : (
                                         <Zap className="w-3 h-3" />
                                       )}
-                                      {hl.importedSfxId ? "已存音效板" : "存入音效板"}
+                                      {hl.importedSfxId ? "已存音效板" : "存音效板"}
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => handleDeleteHighlightWithConfirm(safeDetail.id, hl)}
                                       className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 transition-colors"
                                       title="删除高光（带确认）"
+                                      aria-label={`删除高光 ${hl.title}`}
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
@@ -2251,7 +2527,7 @@ export default function RecapTab({
                                       <div className="h-1.5 rounded-full bg-white/8 overflow-hidden">
                                         <div
                                           className={`h-full rounded-full ${
-                                            stat.clippingCount >= 2
+                                            relativeLeaders.topClipper === speaker
                                               ? "bg-gradient-to-r from-amber-400 to-rose-500"
                                               : "bg-gradient-to-r from-sky-400 to-indigo-400"
                                           }`}
@@ -2263,12 +2539,19 @@ export default function RecapTab({
                                           发言 {fmtDur(stat.speakingSec)} · {stat.utteranceCount} 句
                                         </span>
                                         {stat.clippingCount > 0 && (
-                                          <span className="text-rose-300">
-                                            🔥 爆麦 {stat.clippingCount} 次
+                                          <span
+                                            className={
+                                              relativeLeaders.topClipper === speaker
+                                                ? "text-rose-300 font-medium"
+                                                : "text-slate-400"
+                                            }
+                                          >
+                                            {relativeLeaders.topClipper === speaker ? "🔥 爆麦王 " : "爆麦 "}
+                                            {stat.clippingCount} 次
                                           </span>
                                         )}
-                                        {stat.overlapCount >= 10 && (
-                                          <span className="text-purple-300">⚡ 爱抢话</span>
+                                        {relativeLeaders.topOverlapper === speaker && (
+                                          <span className="text-purple-300 font-medium">⚡ 最爱抢话</span>
                                         )}
                                       </div>
                                     </div>
@@ -2285,8 +2568,18 @@ export default function RecapTab({
                                   )}
 
                                   {persona?.bestQuote && (
-                                    <div className="text-xs text-amber-200/95 bg-amber-500/10 border border-amber-400/20 rounded-lg px-2.5 py-1.5 italic">
-                                      “{persona.bestQuote}”
+                                    <div className="text-xs text-amber-200/95 bg-amber-500/10 border border-amber-400/20 rounded-lg px-2.5 py-2 flex items-start justify-between gap-2">
+                                      <span className="italic leading-relaxed">“{persona.bestQuote}”</span>
+                                      {typeof persona.bestQuoteSec === "number" && safeDetail.audioAvailable && (
+                                        <button
+                                          type="button"
+                                          onClick={() => seekMainAudio(persona.bestQuoteSec!, true)}
+                                          className="shrink-0 px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-400/35 border border-amber-400/35 text-[10px] font-mono text-amber-100 not-italic flex items-center gap-1 transition-colors"
+                                          title={`点击直听 ${speaker} 说这句原声 (${fmtDur(persona.bestQuoteSec)})`}
+                                        >
+                                          ▶ 听原声
+                                        </button>
+                                      )}
                                     </div>
                                   )}
 
@@ -2424,20 +2717,22 @@ export default function RecapTab({
                               >
                                 全频道
                               </button>
-                              {Object.keys(safeDetail.aiReport.speakerWords || {}).map((sp) => (
-                                <button
-                                  key={sp}
-                                  type="button"
-                                  onClick={() => setWordFilterSpeaker(sp)}
-                                  className={`text-[11px] px-2 py-0.5 rounded-lg ${
-                                    wordFilterSpeaker === sp
-                                      ? "bg-sky-500/25 text-sky-200 border border-sky-400/35"
-                                      : "bg-white/5 text-slate-400 hover:text-white"
-                                  }`}
-                                >
-                                  {sp}
-                                </button>
-                              ))}
+                              {Object.entries(safeDetail.aiReport.speakerWords || {})
+                                .filter(([, list]) => Array.isArray(list) && list.length > 0)
+                                .map(([sp]) => (
+                                  <button
+                                    key={sp}
+                                    type="button"
+                                    onClick={() => setWordFilterSpeaker(sp)}
+                                    className={`text-[11px] px-2 py-0.5 rounded-lg ${
+                                      wordFilterSpeaker === sp
+                                        ? "bg-sky-500/25 text-sky-200 border border-sky-400/35"
+                                        : "bg-white/5 text-slate-400 hover:text-white"
+                                    }`}
+                                  >
+                                    {sp}
+                                  </button>
+                                ))}
                             </div>
                           </div>
                           <div className="flex items-center gap-2 flex-wrap py-0.5">
@@ -2457,9 +2752,19 @@ export default function RecapTab({
                                   key={`${w.word}-${idx}`}
                                   type="button"
                                   onClick={() => handleWordClick(w.word)}
-                                  className={`rounded-full border transition-transform hover:scale-105 cursor-pointer ${sizeClass} ${WORD_PALETTE[idx % WORD_PALETTE.length]}`}
+                                  className={`rounded-full border transition-transform hover:scale-105 cursor-pointer inline-flex items-center gap-1 ${sizeClass} ${WORD_PALETTE[idx % WORD_PALETTE.length]}`}
+                                  title={
+                                    typeof w.matchCount === "number" && w.matchCount > 0
+                                      ? `点击检索原声中出现 ${w.matchCount} 次的「${w.word}」`
+                                      : `点击检索「${w.word}」`
+                                  }
                                 >
-                                  {w.word}
+                                  <span>{w.word}</span>
+                                  {typeof w.matchCount === "number" && w.matchCount > 0 && (
+                                    <span className="text-[10px] opacity-70 font-mono font-normal">
+                                      {w.matchCount}
+                                    </span>
+                                  )}
                                 </button>
                               );
                             })}
@@ -2467,44 +2772,84 @@ export default function RecapTab({
                         </div>
                       )}
 
-                      {/* 原声情绪对话逐字稿（默认展开 + 上/下一条快速跳转 + 分批加载防卡顿 + 每句直剪） */}
-                      <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
+                      {/* 原声情绪对话逐字稿（无嵌套双滚动条 + 筛选条件匹配跳读 + 跟随播放 + 每句直剪） */}
+                      <div
+                        ref={transcriptSectionRef}
+                        className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3 scroll-mt-4"
+                      >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <h4 className="text-sm font-semibold text-white">
-                            原声情绪对话检索 ({filteredUtterances.length} 条)
-                          </h4>
-                          {filteredUtterances.length > 0 && safeDetail.audioAvailable && (
-                            <div className="flex items-center gap-1.5 text-[11px]">
-                              <span className="text-slate-400 font-mono">
-                                {Math.min(activeMatchIdx + 1, filteredUtterances.length)} /{" "}
-                                {filteredUtterances.length}
-                              </span>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-sm font-semibold text-white">
+                              原声情绪对话检索 ({filteredUtterances.length} 条)
+                            </h4>
+                            {hasActiveTranscriptFilter && (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const next =
-                                    (activeMatchIdx - 1 + filteredUtterances.length) %
-                                    filteredUtterances.length;
-                                  setActiveMatchIdx(next);
-                                  seekMainAudio(filteredUtterances[next].startSec, true);
+                                  setTranscriptQuery("");
+                                  setTranscriptSpeaker("__all__");
+                                  setTranscriptEmotion("__all__");
+                                  setActiveMatchIdx(0);
+                                  setTranscriptLimit(60);
                                 }}
-                                className="px-2 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-200"
+                                className="text-[11px] px-2 py-0.5 rounded-lg bg-white/8 hover:bg-white/15 text-slate-300"
                               >
-                                ‹ 上一句
+                                清空筛选
                               </button>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {safeDetail.audioAvailable && !hasActiveTranscriptFilter && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const next = (activeMatchIdx + 1) % filteredUtterances.length;
-                                  setActiveMatchIdx(next);
-                                  seekMainAudio(filteredUtterances[next].startSec, true);
-                                }}
-                                className="px-2 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-200"
+                                onClick={() => setFollowPlayback((v) => !v)}
+                                className={`text-[11px] px-2 py-0.5 rounded-lg border transition-colors ${
+                                  followPlayback
+                                    ? "bg-sky-500/20 border-sky-400/35 text-sky-200"
+                                    : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
+                                }`}
+                                title="播放完整录音时自动展开到当前正在播的那一句"
                               >
-                                下一句 ›
+                                {followPlayback ? "● 跟随播放中" : "○ 跟随播放"}
                               </button>
-                            </div>
-                          )}
+                            )}
+                            {hasActiveTranscriptFilter &&
+                              filteredUtterances.length > 0 &&
+                              safeDetail.audioAvailable && (
+                                <div className="flex items-center gap-1.5 text-[11px]">
+                                  <span className="text-slate-400 font-mono">
+                                    匹配 {Math.min(activeMatchIdx + 1, filteredUtterances.length)} /{" "}
+                                    {filteredUtterances.length}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next =
+                                        (activeMatchIdx - 1 + filteredUtterances.length) %
+                                        filteredUtterances.length;
+                                      setActiveMatchIdx(next);
+                                      if (next >= transcriptLimit) setTranscriptLimit(next + 30);
+                                      seekMainAudio(filteredUtterances[next].startSec, true);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-200"
+                                  >
+                                    ‹ 上一处
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = (activeMatchIdx + 1) % filteredUtterances.length;
+                                      setActiveMatchIdx(next);
+                                      if (next >= transcriptLimit) setTranscriptLimit(next + 30);
+                                      seekMainAudio(filteredUtterances[next].startSec, true);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-200"
+                                  >
+                                    下一处 ›
+                                  </button>
+                                </div>
+                              )}
+                          </div>
                         </div>
 
                         {/* 搜索框 + 说话人过滤 + 情绪过滤 */}
@@ -2527,6 +2872,7 @@ export default function RecapTab({
                                 type="button"
                                 onClick={() => setTranscriptQuery("")}
                                 className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                                aria-label="清空搜索关键词"
                               >
                                 <X className="w-3 h-3" />
                               </button>
@@ -2600,7 +2946,7 @@ export default function RecapTab({
                               : "尚未进行 AI 原声转写，生成战报后即可按关键词/情绪检索每一句原声"}
                           </div>
                         ) : (
-                          <div className="space-y-1.5 max-h-[420px] overflow-y-auto scrollbar-thin pr-1">
+                          <div className="space-y-1.5">
                             {filteredUtterances.slice(0, transcriptLimit).map((u, idx) => {
                               const emKey = u.emotionKey || classifyEmotion(u.emotion || "");
                               const isActiveRow =
@@ -2651,6 +2997,7 @@ export default function RecapTab({
                                       }
                                       className="p-1 rounded bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200 shrink-0"
                                       title="直接把这句剪成高光"
+                                      aria-label={`把 ${u.speaker} 这句剪成高光`}
                                     >
                                       <Scissors className="w-3 h-3" />
                                     </button>
@@ -2680,38 +3027,74 @@ export default function RecapTab({
         </div>
       )}
 
-      {/* ==================== 全局吸底迷你播放器（Portal 到 body，跨分区永不失联） ==================== */}
+      {/* ==================== 全局点选句子剪辑浮层（Portal 到 body，任意页面点剪不踢走上下文） ==================== */}
+      {clipPanelState.open && safeDetail?.audioAvailable && (
+        <RecapClipPanel
+          durationSec={effectiveDuration}
+          currentTimeSec={audioCurrentTime}
+          initialStartSec={clipPanelState.startSec}
+          initialEndSec={clipPanelState.endSec}
+          initialTitle={clipPanelState.title}
+          utterances={safeDetail.utterances}
+          previewing={Boolean(previewRange) && mainPlaying}
+          previewLoop={Boolean(previewRange?.loop)}
+          onStartPreview={startClipPreview}
+          onStopPreview={stopClipPreview}
+          onSave={async (payload) => {
+            const { importToSfx, ...clipPayload } = payload;
+            const created = await onCreateCustomHighlight(safeDetail.id, clipPayload);
+            if (created) {
+              setJustCreatedHlId(created.id);
+              setTimeout(() => setJustCreatedHlId(null), 3500);
+              if (importToSfx) {
+                await handleImportSfx(safeDetail.id, created.id);
+              }
+              return true;
+            }
+            return false;
+          }}
+          onClose={() => {
+            stopClipPreview();
+            setClipPanelState((p) => ({ ...p, open: false }));
+          }}
+        />
+      )}
+
+      {/* ==================== 全局吸底迷你播放器（Portal 到 body，可关闭，±10s 步进，跨分区永不失联） ==================== */}
       {showStickyPlayer &&
         safeDetail &&
         createPortal(
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] w-[min(94vw,680px)] rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-sky-400/35 shadow-2xl shadow-black/70 px-3.5 py-2.5">
-            <div className="flex items-center gap-2.5">
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] w-[min(94vw,720px)] rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-sky-400/35 shadow-2xl shadow-black/70 px-3.5 py-2.5">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={toggleMainPlay}
+                aria-label={mainPlaying ? "暂停播放" : "继续播放"}
                 className="w-8 h-8 rounded-full bg-sky-500 hover:bg-sky-400 text-white flex items-center justify-center shrink-0"
               >
                 {mainPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
               </button>
               <button
                 type="button"
-                onClick={() => skipMain(-5)}
-                className="p-1 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 text-[10px] flex items-center gap-0.5 shrink-0"
-                title="后退 5 秒"
+                onClick={() => skipMain(-10)}
+                aria-label="后退 10 秒"
+                className="px-1.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 text-[10px] flex items-center gap-0.5 shrink-0"
+                title="后退 10 秒"
               >
                 <RotateCcw className="w-3 h-3" />
-                5s
+                -10s
               </button>
               <button
                 type="button"
-                onClick={() => skipMain(5)}
-                className="p-1 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 text-[10px] flex items-center gap-0.5 shrink-0"
-                title="前进 5 秒"
+                onClick={() => skipMain(10)}
+                aria-label="前进 10 秒"
+                className="px-1.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 text-[10px] flex items-center gap-0.5 shrink-0"
+                title="前进 10 秒"
               >
-                5s
+                +10s
                 <RotateCw className="w-3 h-3" />
               </button>
-              <div className="min-w-0 flex-1 space-y-1">
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="text-slate-200 truncate">
                     {currentCaption || safeDetail.title}
@@ -2728,24 +3111,40 @@ export default function RecapTab({
                       seekMainAudio(ratio * effectiveDuration, mainPlaying);
                     }
                   }}
-                  className="h-1.5 rounded-full bg-white/12 cursor-pointer overflow-hidden"
+                  className="h-4 py-1.5 flex items-center cursor-pointer"
                 >
-                  <div
-                    style={{
-                      width: `${Math.min(100, (audioCurrentTime / effectiveDuration) * 100)}%`,
-                    }}
-                    className="h-full bg-gradient-to-r from-sky-400 to-emerald-400"
-                  />
+                  <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                    <div
+                      style={{
+                        width: `${Math.min(100, (audioCurrentTime / effectiveDuration) * 100)}%`,
+                      }}
+                      className="h-full bg-gradient-to-r from-sky-400 to-emerald-400"
+                    />
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => openCustomClipAt(audioCurrentTime)}
+                aria-label="从当前位置剪辑高光"
                 className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 text-[11px] flex items-center gap-1 shrink-0"
-                title="直接从当前位置剪一段高光"
+                title="直接从当前位置点选句子剪一段高光"
               >
                 <Scissors className="w-3 h-3" />
                 剪
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  mainAudioRef.current?.pause();
+                  setPreviewRange(null);
+                  setStickyDismissed(true);
+                }}
+                aria-label="关闭迷你播放器"
+                title="暂停并收起迷你播放器"
+                className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>,
@@ -2895,17 +3294,18 @@ export default function RecapTab({
                   <button
                     type="button"
                     onClick={() => setPosterPreview(null)}
+                    aria-label="关闭长图预览"
                     className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
-              <div className="flex-1 overflow-y-auto scrollbar-thin p-4 bg-black/40 flex justify-center">
+              <div className="flex-1 overflow-y-auto scrollbar-thin p-4 bg-black/40 block">
                 <img
                   src={posterPreview.dataUrl}
                   alt="开黑战报分享图预览"
-                  className="w-full max-w-[540px] h-auto rounded-xl border border-white/10 shadow-xl"
+                  className="block mx-auto w-full max-w-[560px] h-auto rounded-xl border border-white/10 shadow-xl"
                 />
               </div>
             </div>

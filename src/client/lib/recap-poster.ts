@@ -116,6 +116,7 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
     ? source.data.aiReport?.overallMood || "开黑声学档案"
     : source.data.overallMood;
   const summary = isSession ? source.data.aiReport?.summary || "" : source.data.summary;
+  const chapters = isSession ? source.data.aiReport?.chapters || [] : [];
   const mvp = isSession ? source.data.aiReport?.mvp : source.data.mvp;
   const personas = isSession
     ? source.data.aiReport?.personas || []
@@ -194,8 +195,70 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
     }
     y += 36;
 
-    // 5. 今晚回顾正文卡片（支持自然分段与可选小标题，像朋友发群里的清爽复盘）
-    if (summary) {
+    // 5. 今晚回顾正文卡片（长场按自然大阶段展开，短场直接展示整段复盘）
+    if (chapters.length > 0) {
+      if (summary) {
+        ctx.font = `16px ${FONT_FAMILY}`;
+        const leadLines = wrapText(ctx, summary, CONTENT_W - 40);
+        const leadH = 26 + leadLines.length * 25 + 14;
+        if (!dryRun) {
+          drawRoundedRect(ctx, PAD, y, CONTENT_W, leadH, 14);
+          ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+          ctx.stroke();
+          ctx.fillStyle = "#e2e8f0";
+          let ly = y + 32;
+          for (const l of leadLines) {
+            ctx.fillText(l, PAD + 20, ly);
+            ly += 25;
+          }
+        }
+        y += leadH + 16;
+      }
+
+      if (!dryRun) {
+        drawBadgeDot(ctx, PAD + 6, y + 14, "#38bdf8");
+        ctx.font = `bold 19px ${FONT_FAMILY}`;
+        ctx.fillStyle = "#f1f5f9";
+        ctx.fillText(`今晚故事线 (${chapters.length} 个阶段)`, PAD + 18, y + 20);
+      }
+      y += 36;
+
+      for (const ch of chapters) {
+        const cleanBody = ch.summary.replace(/[\[【]\d{1,2}:\d{2}(?::\d{2})?[\]】]/g, "").replace(/\s{2,}/g, " ").trim();
+        ctx.font = `16px ${FONT_FAMILY}`;
+        const bodyLines = wrapText(ctx, cleanBody, CONTENT_W - 44);
+        const cardH = 52 + bodyLines.length * 25 + 14;
+        if (!dryRun) {
+          drawRoundedRect(ctx, PAD, y, CONTENT_W, cardH, 14);
+          ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
+          ctx.stroke();
+
+          ctx.font = `bold 16px ${FONT_FAMILY}`;
+          ctx.fillStyle = "#7dd3fc";
+          ctx.fillText(truncateText(ctx, ch.title, CONTENT_W - 220), PAD + 20, y + 28);
+
+          const timeTag = ch.wallTimeRange || ch.timeRange;
+          ctx.font = `12px monospace`;
+          ctx.fillStyle = "#94a3b8";
+          const tw = ctx.measureText(timeTag).width;
+          ctx.fillText(timeTag, PAD + CONTENT_W - 20 - tw, y + 27);
+
+          ctx.font = `16px ${FONT_FAMILY}`;
+          ctx.fillStyle = "#e2e8f0";
+          let cy = y + 54;
+          for (const l of bodyLines) {
+            ctx.fillText(l, PAD + 20, cy);
+            cy += 25;
+          }
+        }
+        y += cardH + 12;
+      }
+      y += 8;
+    } else if (summary) {
       const blocks = summary
         .split(/\r?\n/)
         .map((s) => s.trim())
@@ -289,8 +352,8 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
       y += boxH + 22;
     }
 
-    // 7. 精选高光名场面（优先展示手动+AI高光；无高光时回退展示关键时间点）
-    const topHighlights = highlights.slice(0, 5);
+    // 7. 精选高光名场面（优先展示手动+AI高光，长场最多 8 段；无高光时回退展示关键时间点）
+    const topHighlights = highlights.slice(0, 8);
     if (topHighlights.length > 0) {
       if (!dryRun) {
         drawBadgeDot(ctx, PAD + 6, y + 14, "#fbbf24");
@@ -491,7 +554,7 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
 
           ctx.fillStyle = "#94a3b8";
           ctx.fillText(
-            `${formatDur(s.speakingSec)} (${s.speakingRatio}%) · 峰值 ${s.peakDb}dB${s.clippingCount > 0 ? ` · 爆麦${s.clippingCount}` : ""}`,
+            `${formatDur(s.speakingSec)} (${s.speakingRatio}%) · ${s.utteranceCount} 句${s.clippingCount >= 5 ? ` · 爆麦 ${s.clippingCount} 次` : ""}`,
             barX + barW + 14,
             y + 17
           );

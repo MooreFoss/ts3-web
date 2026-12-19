@@ -29,6 +29,8 @@ class MusicManager {
   private botError: string | undefined;
   private botChannelId: string | undefined;
   private botNickname = baseConfig.audioBot.defaultNickname;
+  /** 记录本进程中音乐 Bot 使用过的全部动态歌名昵称，供开黑记录员精确排除而不误伤普通用户 */
+  private knownBotNicknames = new Set<string>([baseConfig.audioBot.defaultNickname]);
 
   private status: MusicState["status"] = "idle";
   private currentTrack: Track | null = null;
@@ -433,7 +435,30 @@ class MusicManager {
       if (Buffer.byteLength(trimmed + ch, "utf8") > 30) break;
       trimmed += ch;
     }
-    if (trimmed.trim()) this.botNickname = trimmed.trim();
+    if (trimmed.trim()) {
+      const finalNick = trimmed.trim();
+      this.botNickname = finalNick;
+      this.rememberBotNickname(finalNick);
+    }
+  }
+
+  private rememberBotNickname(nick: string): void {
+    const clean = nick.trim();
+    if (!clean) return;
+    if (this.knownBotNicknames.has(clean)) {
+      this.knownBotNicknames.delete(clean);
+    }
+    this.knownBotNicknames.add(clean);
+    while (this.knownBotNicknames.size > 32) {
+      const oldest = this.knownBotNicknames.values().next().value;
+      if (oldest) this.knownBotNicknames.delete(oldest);
+      else break;
+    }
+  }
+
+  /** 返回当前已知的音乐 Bot 昵称集合（含默认昵称与最近切歌改名记录） */
+  getKnownBotNicknames(): string[] {
+    return Array.from(this.knownBotNicknames);
   }
 
   private async updateBotPresence(track: Track): Promise<void> {
@@ -485,7 +510,10 @@ class MusicManager {
     this.botConnected = botInfo.connected;
     this.botError = botInfo.error;
     if (botInfo.channelId) this.botChannelId = botInfo.channelId;
-    if (botInfo.nickname) this.botNickname = botInfo.nickname;
+    if (botInfo.nickname) {
+      this.botNickname = botInfo.nickname;
+      this.rememberBotNickname(botInfo.nickname);
+    }
 
     if (!botInfo.connected) {
       if (prevConnected !== this.botConnected) {

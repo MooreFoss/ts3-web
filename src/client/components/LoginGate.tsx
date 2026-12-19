@@ -3,6 +3,7 @@ import { KeyRound, Loader2, Lock, LogOut, Music2, ShieldCheck, User } from "luci
 import type { UserPublic } from "@shared/types";
 
 interface LoginGateProps {
+  authEnabled?: boolean;
   mustChangePassword: boolean;
   pendingUser: UserPublic | null;
   onLogin: (username: string, password: string, remember: boolean) => Promise<void>;
@@ -13,6 +14,7 @@ interface LoginGateProps {
 const LAST_USER_KEY = "ts3web_last_username";
 
 export default function LoginGate({
+  authEnabled = true,
   mustChangePassword,
   pendingUser,
   onLogin,
@@ -38,11 +40,11 @@ export default function LoginGate({
   async function handleLoginSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmed = username.trim();
-    if (!trimmed || !password) return;
+    if (!trimmed || (authEnabled && !password)) return;
     setSubmitting(true);
     setError(null);
     try {
-      await onLogin(trimmed, password, remember);
+      await onLogin(trimmed, authEnabled ? password : "", remember);
       try {
         localStorage.setItem(LAST_USER_KEY, trimmed);
       } catch {
@@ -165,7 +167,9 @@ export default function LoginGate({
             <Music2 className="w-7 h-7 text-blue-300" />
           </div>
           <h1 className="text-xl font-bold tracking-tight">TeamSpeak 3 音乐与语音台</h1>
-          <p className="text-xs text-slate-400 mt-1">请输入用户名与密码以继续</p>
+          <p className="text-xs text-slate-400 mt-1">
+            {authEnabled ? "请输入用户名与密码以继续" : "输入你的昵称即可进入控制台（免密模式）"}
+          </p>
         </div>
 
         <form onSubmit={handleLoginSubmit} className="space-y-3.5">
@@ -189,16 +193,18 @@ export default function LoginGate({
             )}
           </div>
 
-          <div className="relative">
-            <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="输入密码"
-              className="w-full bg-white/5 border border-white/10 rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-blue-500/60 transition-colors"
-            />
-          </div>
+          {authEnabled && (
+            <div className="relative">
+              <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="输入密码"
+                className="w-full bg-white/5 border border-white/10 rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-blue-500/60 transition-colors"
+              />
+            </div>
+          )}
 
           <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
             <input
@@ -218,7 +224,7 @@ export default function LoginGate({
 
           <button
             type="submit"
-            disabled={submitting || !trimmedName || !password}
+            disabled={submitting || !trimmedName || (authEnabled && !password)}
             className="w-full py-2.5 rounded-xl bg-blue-500 hover:bg-blue-600 disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-medium transition-colors flex items-center justify-center gap-2"
           >
             {submitting && <Loader2 className="w-4 h-4 animate-spin" />}

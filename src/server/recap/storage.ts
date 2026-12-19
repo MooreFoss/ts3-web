@@ -12,6 +12,7 @@ import type {
 } from "../../shared/types.js";
 import { baseConfig, getRuntimeSettings } from "../config.js";
 import { encodePcmToArchiveAudio, RECORDER_BYTES_PER_SEC } from "./audio-utils.js";
+import { formatDateKeyInTimeZone } from "./utils.js";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 export const RECAP_DIR = path.join(DATA_DIR, "recap");
@@ -49,14 +50,47 @@ function enqueueIndexWrite(fn: () => Promise<void>): Promise<void> {
   return next;
 }
 
-/** 根据“开黑日”分界小时（默认凌晨 5 点）计算归属日期 YYYY-MM-DD */
+/** 根据“开黑日”分界小时（默认凌晨 5 点，按本地时区而非容器 UTC）计算归属日期 YYYY-MM-DD */
 export function computeGamingDayKey(timestampMs: number): string {
   const boundaryHour = baseConfig.recap.dayBoundaryHour;
-  const shifted = new Date(timestampMs - boundaryHour * 3600 * 1000);
-  const y = shifted.getFullYear();
-  const m = String(shifted.getMonth() + 1).padStart(2, "0");
-  const d = String(shifted.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  return formatDateKeyInTimeZone(timestampMs - boundaryHour * 3600 * 1000);
+}
+
+/** 快速定位场次完整录音文件（免去每次 HTTP Range 拖拽都重读解析数 MB 的 meta.json） */
+export async function resolveFastSessionAudio(sessionId: string): Promise<{
+  filePath: string;
+  mimeType: string;
+  downloadName: string;
+} | null> {
+  const idx = await loadIndex();
+  const item = idx.sessions.find((s) => s.id === sessionId);
+  const dir = getSessionDir(sessionId);
+  const candidates: Array<{ file: string; mime: string }> = [
+    { file: "full.mp3", mime: "audio/mpeg" },
+    { file: "full.wav", mime: "audio/wav" },
+    { file: "full.ogg", mime: "audio/ogg" },
+  ];
+  for (const cand of candidates) {
+    const p = path.join(dir, cand.file);
+    if (fs.existsSync(p)) {
+      const safeTitle = (item?.title || sessionId).replace(/[\\/:*?"<>|]/g, "_");
+      const dayKey = item?.dayKey || "recap";
+      return {
+        filePath: p,
+        mimeType: cand.mime,
+        downloadName: `${dayKey}_${safeTitle}${path.extname(cand.file)}`,
+      };
+    }
+  }
+  const detail = await getRecapSession(sessionId);
+  if (!detail || !detail.audioFile) return null;
+  const fp = getSessionAudioPath(detail);
+  if (!fs.existsSync(fp)) return null;
+  return {
+    filePath: fp,
+    mimeType: detail.audioMimeType || "audio/mpeg",
+    downloadName: `${detail.dayKey}_${detail.title.replace(/[\\/:*?"<>|]/g, "_")}${path.extname(detail.audioFile) || ".mp3"}`,
+  };
 }
 
 export function getSessionDir(sessionId: string): string {

@@ -137,7 +137,8 @@ export default function RecapAudioPlayer({
     }
     const target = draggingSec;
     setDraggingSec(null);
-    onSeek(target);
+    // 拖动进度条保持当前播放/暂停状态，不再强行打断暂停态自动播放
+    onSeek(target, playing);
   };
 
   const handleDirectJump = () => {
@@ -195,134 +196,137 @@ export default function RecapAudioPlayer({
         </div>
       )}
 
-      <div className="flex items-center gap-2.5 flex-wrap">
-        {/* 播放/暂停主按钮 */}
+      {/* 第一行：独立满宽拖拽进度条（6 小时录音也能高精度拖动，不再被挤成 150px 细条！） */}
+      <div className="flex items-center gap-2.5">
         <button
           type="button"
-          onClick={onTogglePlay}
-          className="w-8 h-8 rounded-full bg-gradient-to-br from-sky-400 to-blue-600 hover:from-sky-300 hover:to-blue-500 text-white flex items-center justify-center shadow-md shadow-sky-950/50 shrink-0 transition-all"
-          title={playing ? "暂停 (空格)" : "播放完整录音 (空格)"}
+          onClick={() => setShowJumpBox((v) => !v)}
+          className="text-xs font-mono text-sky-300 hover:text-sky-200 min-w-[52px] text-right shrink-0 underline decoration-dotted"
+          title="点击输入精确时间跳转（如 01:32:10）"
         >
-          {buffering ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
-          ) : playing ? (
-            <Pause className="w-4 h-4" />
-          ) : (
-            <Play className="w-4 h-4 ml-0.5" />
-          )}
+          {fmtTime(displaySec)}
         </button>
 
-        {/* -10s / +10s 快退快进 */}
-        <div className="flex items-center gap-1 shrink-0">
+        <div
+          ref={barRef}
+          role="slider"
+          tabIndex={0}
+          aria-label="录音播放进度"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(safeDur)}
+          aria-valuenow={Math.round(displaySec)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              onSkip(e.shiftKey ? -30 : -5);
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              onSkip(e.shiftKey ? 30 : 5);
+            }
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={() => setDraggingSec(null)}
+          onPointerLeave={() => {
+            if (draggingSec === null) setHoverInfo(null);
+          }}
+          className="relative flex-1 h-8 flex items-center cursor-pointer touch-none select-none group"
+        >
+          {/* 悬停/拖动时间预览气泡（经过高光附近时同时提示高光标题） */}
+          {hoverInfo && (() => {
+            const nearHl = highlights.find(
+              (h) => hoverInfo.sec >= h.startSec - Math.max(8, safeDur * 0.008) && hoverInfo.sec <= h.endSec + Math.max(8, safeDur * 0.008)
+            );
+            return (
+              <div
+                style={{ left: `${Math.max(8, Math.min(92, hoverInfo.pct))}%` }}
+                className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-900/95 border border-white/15 text-[10px] font-mono text-sky-200 pointer-events-none shadow-lg whitespace-nowrap max-w-[240px] truncate"
+              >
+                {fmtTime(hoverInfo.sec)}
+                {nearHl ? ` · ✨ ${nearHl.title}` : ""}
+              </div>
+            );
+          })()}
+
+          {/* 视觉轨道 */}
+          <div className="relative w-full h-2 rounded-full bg-white/12 overflow-visible">
+            <div
+              style={{ width: `${pct}%` }}
+              className="absolute left-0 top-0 bottom-0 bg-gradient-to-r from-sky-400 to-emerald-400 rounded-full pointer-events-none"
+            />
+            {highlights.map((hl) => {
+              const left = (hl.startSec / safeDur) * 100;
+              return (
+                <span
+                  key={hl.id}
+                  style={{ left: `${Math.min(99, left)}%` }}
+                  className={`absolute -top-1 w-1.5 h-4 -translate-x-1/2 rounded-full pointer-events-none ${
+                    hl.custom ? "bg-purple-400" : "bg-amber-400"
+                  }`}
+                />
+              );
+            })}
+            <span
+              style={{ left: `${pct}%` }}
+              className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-md ring-2 ring-sky-400 pointer-events-none transition-transform ${
+                draggingSec !== null ? "w-4 h-4 scale-110" : "w-3.5 h-3.5 group-hover:scale-125"
+              }`}
+            />
+          </div>
+        </div>
+
+        <span className="text-xs font-mono text-slate-400 min-w-[52px] shrink-0">
+          {fmtTime(safeDur)}
+        </span>
+      </div>
+
+      {/* 第二行：播控、快进退、倍速、音量与剪辑按钮 */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onTogglePlay}
+            aria-label={playing ? "暂停完整录音" : "播放完整录音"}
+            className="w-8 h-8 rounded-full bg-gradient-to-br from-sky-400 to-blue-600 hover:from-sky-300 hover:to-blue-500 text-white flex items-center justify-center shadow-md shadow-sky-950/50 shrink-0 transition-all"
+            title={playing ? "暂停 (空格)" : "播放完整录音 (空格)"}
+          >
+            {buffering ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : playing ? (
+              <Pause className="w-4 h-4" />
+            ) : (
+              <Play className="w-4 h-4 ml-0.5" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => onSkip(-10)}
-            className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-slate-300 flex items-center gap-0.5 transition-colors"
+            aria-label="后退 10 秒"
+            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-slate-300 flex items-center gap-1 transition-colors"
             title="后退 10 秒 (J)"
           >
             <RotateCcw className="w-3 h-3" />
-            <span>10s</span>
+            <span>-10s</span>
           </button>
           <button
             type="button"
             onClick={() => onSkip(10)}
-            className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-slate-300 flex items-center gap-0.5 transition-colors"
+            aria-label="前进 10 秒"
+            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-slate-300 flex items-center gap-1 transition-colors"
             title="前进 10 秒 (L)"
           >
-            <span>10s</span>
+            <span>+10s</span>
             <RotateCw className="w-3 h-3" />
           </button>
         </div>
 
-        {/* 真正可拖拽进度条（28px 宽触控热区 + 悬停预览气泡 + 高光时间点标记） */}
-        <div className="flex-1 min-w-[180px] flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowJumpBox((v) => !v)}
-            className="text-[11px] font-mono text-sky-300 hover:text-sky-200 w-12 text-right shrink-0 underline decoration-dotted"
-            title="点击输入精确时间跳转（如 01:32:10）"
-          >
-            {fmtTime(displaySec)}
-          </button>
-
-          <div
-            ref={barRef}
-            role="slider"
-            tabIndex={0}
-            aria-label="录音播放进度"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(safeDur)}
-            aria-valuenow={Math.round(displaySec)}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowLeft") {
-                e.preventDefault();
-                onSkip(e.shiftKey ? -30 : -5);
-              } else if (e.key === "ArrowRight") {
-                e.preventDefault();
-                onSkip(e.shiftKey ? 30 : 5);
-              }
-            }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={() => setDraggingSec(null)}
-            onPointerLeave={() => {
-              if (draggingSec === null) setHoverInfo(null);
-            }}
-            className="relative flex-1 h-7 flex items-center cursor-pointer touch-none select-none group"
-          >
-            {/* 悬停/拖动时间预览气泡 */}
-            {hoverInfo && (
-              <div
-                style={{ left: `${Math.max(6, Math.min(94, hoverInfo.pct))}%` }}
-                className="absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-900 border border-white/15 text-[10px] font-mono text-sky-200 pointer-events-none shadow-md whitespace-nowrap"
-              >
-                {fmtTime(hoverInfo.sec)}
-              </div>
-            )}
-
-            {/* 视觉轨道 */}
-            <div className="relative w-full h-2 rounded-full bg-white/12 overflow-visible">
-              {/* 已播进度 */}
-              <div
-                style={{ width: `${pct}%` }}
-                className="absolute left-0 top-0 bottom-0 bg-gradient-to-r from-sky-400 to-emerald-400 rounded-full pointer-events-none"
-              />
-
-              {/* 高光时间锚点（浮于进度条上方，不伪造超宽宽度也不被已播层遮挡） */}
-              {highlights.map((hl) => {
-                const left = (hl.startSec / safeDur) * 100;
-                return (
-                  <span
-                    key={hl.id}
-                    style={{ left: `${Math.min(99, left)}%` }}
-                    className={`absolute -top-1 w-1.5 h-4 -translate-x-1/2 rounded-full pointer-events-none ${
-                      hl.custom ? "bg-purple-400" : "bg-amber-400"
-                    }`}
-                  />
-                );
-              })}
-
-              {/* 可抓取圆点游标 */}
-              <span
-                style={{ left: `${pct}%` }}
-                className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-md ring-2 ring-sky-400 pointer-events-none transition-transform ${
-                  draggingSec !== null ? "w-4 h-4 scale-110" : "w-3 h-3 group-hover:scale-125"
-                }`}
-              />
-            </div>
-          </div>
-
-          <span className="text-[11px] font-mono text-slate-400 w-12 shrink-0">
-            {fmtTime(safeDur)}
-          </span>
-        </div>
-
-        {/* 倍速 + 音量 + 快捷剪辑 */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onCycleRate}
+            aria-label={`播放倍速 ${playbackRate}x`}
             className="px-2 py-1 rounded-lg bg-white/6 hover:bg-white/12 text-[11px] font-mono text-sky-200 border border-white/10 transition-colors"
             title="点击切换播放倍速"
           >
@@ -332,6 +336,7 @@ export default function RecapAudioPlayer({
           <button
             type="button"
             onClick={onToggleMute}
+            aria-label={muted ? "取消静音" : "静音"}
             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 transition-colors"
             title={muted ? "取消静音" : "静音"}
           >
@@ -344,19 +349,20 @@ export default function RecapAudioPlayer({
 
           <input
             type="range"
+            aria-label="播放器音量"
             min={0}
             max={1}
             step={0.05}
             value={muted ? 0 : volume}
             onChange={(e) => onVolumeChange(Number(e.target.value))}
-            className="w-14 h-1 accent-sky-400 cursor-pointer hidden sm:block"
+            className="w-16 h-1 accent-sky-400 cursor-pointer hidden sm:block"
           />
 
           <button
             type="button"
             onClick={() => onOpenCustomClip(currentTimeSec)}
-            className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-amber-200 text-[11px] flex items-center gap-1 transition-colors"
-            title="从当前播放位置剪一段高光 (I/O 快捷键可标起止点)"
+            className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-amber-200 text-[11px] font-medium flex items-center gap-1 transition-colors"
+            title="从当前播放位置按对话句子剪一段高光 (I/O 快捷键)"
           >
             <Scissors className="w-3 h-3" />
             剪高光

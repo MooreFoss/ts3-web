@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { baseConfig } from "../config.js";
-import type { RecapUtterance } from "../../shared/types.js";
+import type { RecapMicSlot, RecapUtterance } from "../../shared/types.js";
+import { isSyntheticUtteranceId } from "./utils.js";
 
 /** 录制器统一内部混音与 AI 输入格式：16kHz 单声道 16-bit Signed LE PCM */
 export const RECORDER_SAMPLE_RATE = 16000;
@@ -203,10 +204,31 @@ export interface CompactAudioSegmentMap {
   isClipping: boolean;
   isOverlap: boolean;
   utteranceIds: string[];
+  /** 物理逐句开麦时间槽（TS3 按独立客户端音频流捕获，精准锁死说话人与 0.1s 时间戳） */
+  micSlots?: RecapMicSlot[];
 }
 
 export const DEFAULT_AUDIO_BATCH_MAX_SEC = 480;
-export const DEFAULT_AUDIO_BATCH_MAX_UTTERANCES = 140;
+export const DEFAULT_AUDIO_BATCH_MAX_UTTERANCES = 240;
+
+/** 根据重映射后的紧凑起止时间精准重算内部物理开麦时间槽偏移 */
+function remapSegmentMicSlots(
+  seg: CompactAudioSegmentMap,
+  newCompactStartSec: number,
+  newCompactEndSec: number
+): RecapMicSlot[] | undefined {
+  if (!seg.micSlots || seg.micSlots.length === 0) return undefined;
+  const maxDur = Math.max(0, newCompactEndSec - newCompactStartSec);
+  return seg.micSlots.map((slot) => {
+    const relS = Math.max(0, Math.min(maxDur, slot.origStartSec - seg.origStartSec));
+    const relE = Math.max(relS, Math.min(maxDur, slot.origEndSec - seg.origStartSec));
+    return {
+      ...slot,
+      compactStartSec: Number((newCompactStartSec + relS).toFixed(2)),
+      compactEndSec: Number((newCompactStartSec + relE).toFixed(2)),
+    };
+  });
+}
 
 /** 获取当前生效的单批紧凑人声上限秒数（默认 480s = 8 分钟纯人声，可用环境变量微调） */
 export function getAudioBatchMaxSec(): number {
@@ -257,6 +279,7 @@ interface NonOverlappingSpan {
   isClipping: boolean;
   isOverlap: boolean;
   utteranceIds: string[];
+  utterances: RecapUtterance[];
 }
 
 /**
@@ -270,7 +293,7 @@ function buildNonOverlappingSpans(
   minOriginSec = 0
 ): NonOverlappingSpan[] {
   const sorted = [...utterances]
-    .filter((u) => u.durationSec >= 0.45 && u.endSec > minOriginSec)
+    .filter((u) => !isSyntheticUtteranceId(u.id) && u.durationSec >= 0.45 && u.endSec > minOriginSec)
     .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
 
   if (sorted.length === 0) {
@@ -286,6 +309,7 @@ function buildNonOverlappingSpans(
         isClipping: false,
         isOverlap: false,
         utteranceIds: [],
+        utterances: [],
       },
     ];
   }
@@ -325,6 +349,7 @@ function buildNonOverlappingSpans(
         isClipping: false,
         isOverlap: false,
         utteranceIds: [],
+        utterances: [],
       };
       for (const u of island.utterances) {
         const uMid = (u.startSec + u.endSec) / 2;
@@ -334,13 +359,14 @@ function buildNonOverlappingSpans(
         if (u.peakDb > span.peakDb) span.peakDb = u.peakDb;
         if (u.isClipping) span.isClipping = true;
         if (u.isOverlap) span.isOverlap = true;
-        // 每条说话段仅归属中点落入的那个子段（若岛只有一段则必然归属），避免跨子段重复计数
-        if (
-          (uMid >= cursor && uMid <= nextEnd) ||
+        // 每条说话段仅归属中点落入的半开区间 [cursor, nextEnd)（末段含右端点），杜绝跨 45s 边界重复生成同 ID 槽位
+        const inSpan =
+          (uMid >= cursor && (nextEnd === island.endSec ? uMid <= nextEnd : uMid < nextEnd)) ||
           (cursor === island.startSec && uMid < cursor) ||
-          (nextEnd === island.endSec && uMid > nextEnd)
-        ) {
+          (nextEnd === island.endSec && uMid > nextEnd);
+        if (inSpan) {
           span.utteranceIds.push(u.id);
+          span.utterances.push(u);
         }
       }
       if (span.speakers.size === 0 && island.utterances.length > 0) {
@@ -432,6 +458,26 @@ export function planCompactAudioBatches(
     }
     const cStart = Number(curSec.toFixed(2));
     const cEnd = Number((curSec + spanDur).toFixed(2));
+    const micSlots: RecapMicSlot[] = span.utterances
+      .slice()
+      .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec)
+      .map((u) => {
+        const clampedOrigStart = Math.max(span.origStartSec, Math.min(span.origEndSec, u.startSec));
+        const clampedOrigEnd = Math.max(clampedOrigStart, Math.min(span.origEndSec, u.endSec));
+        const relS = clampedOrigStart - span.origStartSec;
+        const relE = clampedOrigEnd - span.origStartSec;
+        return {
+          id: u.id,
+          speaker: u.speaker,
+          compactStartSec: Number((cStart + relS).toFixed(2)),
+          compactEndSec: Number((cStart + relE).toFixed(2)),
+          origStartSec: Number(clampedOrigStart.toFixed(2)),
+          origEndSec: Number(clampedOrigEnd.toFixed(2)),
+          peakDb: Number(u.peakDb.toFixed(1)),
+          isClipping: u.isClipping,
+          isOverlap: u.isOverlap,
+        };
+      });
     curSegments.push({
       compactStartSec: cStart,
       compactEndSec: cEnd,
@@ -442,6 +488,7 @@ export function planCompactAudioBatches(
       isClipping: span.isClipping,
       isOverlap: span.isOverlap,
       utteranceIds: span.utteranceIds,
+      micSlots: micSlots.length > 0 ? micSlots : undefined,
     });
     curSec = cEnd;
     curUttCount += span.utteranceIds.length;
@@ -484,9 +531,25 @@ export function planTailCompactAudioBatches(
     }
   }
 
-  const remainingUtterances = allUtterances.filter(
-    (u) => !committedIds.has(u.id) && u.endSec > committedUntilSec + 0.05
-  );
+  const remainingUtterances: RecapUtterance[] = [];
+  for (const u of allUtterances) {
+    if (isSyntheticUtteranceId(u.id)) continue;
+    if (u.endSec <= committedUntilSec + 0.05) continue;
+    if (committedIds.has(u.id)) {
+      // 若一条长发言跨越已提交批次末尾（如 40-48s 跨过 45s 切点），保留未听到的尾部片段并用独立 ID 避免撞槽
+      const tailDur = u.endSec - committedUntilSec;
+      if (tailDur >= 0.45) {
+        remainingUtterances.push({
+          ...u,
+          id: `${u.id}~tail`,
+          startSec: Number(committedUntilSec.toFixed(2)),
+          durationSec: Number(tailDur.toFixed(2)),
+        });
+      }
+      continue;
+    }
+    remainingUtterances.push(u);
+  }
   if (remainingUtterances.length === 0) {
     return normalizedCommitted;
   }
@@ -510,10 +573,12 @@ export function splitCompactBatchPlan(
     const remapped: CompactAudioSegmentMap[] = segs.map((s, idx) => {
       if (idx > 0) cur = Number((cur + 0.35).toFixed(2));
       const dur = Number((s.origEndSec - s.origStartSec).toFixed(2));
+      const cEnd = Number((cur + dur).toFixed(2));
       const out: CompactAudioSegmentMap = {
         ...s,
         compactStartSec: cur,
-        compactEndSec: Number((cur + dur).toFixed(2)),
+        compactEndSec: cEnd,
+        micSlots: remapSegmentMicSlots(s, cur, cEnd),
       };
       cur = out.compactEndSec;
       uttCount += s.utteranceIds.length;
@@ -778,10 +843,13 @@ export async function readCompactBatchPcmFromFile(
         curSec += 0.35;
       }
       const dur = slice.length / RECORDER_BYTES_PER_SEC;
+      const cStart = Number(curSec.toFixed(2));
+      const cEnd = Number((curSec + dur).toFixed(2));
       actualSegments.push({
         ...seg,
-        compactStartSec: Number(curSec.toFixed(2)),
-        compactEndSec: Number((curSec + dur).toFixed(2)),
+        compactStartSec: cStart,
+        compactEndSec: cEnd,
+        micSlots: remapSegmentMicSlots(seg, cStart, cEnd),
       });
       chunks.push(slice);
       curSec += dur;
@@ -879,10 +947,13 @@ export async function extractSingleCompactBatchAudio(
       }
       const slice = windowPcm.subarray(sByte, eByte);
       const dur = slice.length / RECORDER_BYTES_PER_SEC;
+      const cStart = Number(curSec.toFixed(2));
+      const cEnd = Number((curSec + dur).toFixed(2));
       actualSegments.push({
         ...seg,
-        compactStartSec: Number(curSec.toFixed(2)),
-        compactEndSec: Number((curSec + dur).toFixed(2)),
+        compactStartSec: cStart,
+        compactEndSec: cEnd,
+        micSlots: remapSegmentMicSlots(seg, cStart, cEnd),
       });
       chunks.push(slice);
       curSec += dur;
@@ -1062,7 +1133,7 @@ export async function clipHighlightAudio(
   await fs.promises.mkdir(outDir, { recursive: true });
 
   const padSec = Math.max(0, Math.min(5, options?.padSec ?? 2));
-  const maxDur = options?.maxDurationSec ?? (options?.preserveSelection ? 50 : 40);
+  const maxDur = options?.maxDurationSec ?? (options?.preserveSelection ? 65 : 60);
 
   const selStart = Math.max(0, Math.min(totalDurationSec, Number(rawStartSec.toFixed(2))));
   let selEnd = Math.max(selStart, Math.min(totalDurationSec, Number(rawEndSec.toFixed(2))));

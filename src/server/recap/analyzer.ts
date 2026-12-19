@@ -10,10 +10,12 @@ import type {
   RecapEventItem,
   RecapHighlight,
   RecapHighlightCategory,
+  RecapMicSlot,
   RecapPersona,
   RecapSessionDetail,
   RecapSpeakerStat,
   RecapStoryChapter,
+  RecapUtterance,
   RecapWordItem,
 } from "../../shared/types.js";
 import { classifyEmotion, EMOTION_KEYS, EMOTION_META } from "../../shared/emotion.js";
@@ -37,6 +39,15 @@ import {
   mutateRecapSession,
   saveDailyReport,
 } from "./storage.js";
+import {
+  buildGlossaryPromptBlock,
+  buildVerifiedWordCloud,
+  countTranscriptMatches,
+  formatClockInTimeZone,
+  isIgnoredRecapSpeaker,
+  isStopwordOrProfanity,
+  isSyntheticUtteranceId,
+} from "./utils.js";
 
 const runningSessions = new Set<string>();
 const sessionAbortControllers = new Map<string, AbortController>();
@@ -82,6 +93,7 @@ interface ChatCompletionResult {
 interface AudioBatchParsed {
   batchSummary?: string;
   entries: Array<{
+    uttId?: string;
     origStartSec: number;
     origEndSec: number;
     speaker: string;
@@ -90,6 +102,8 @@ interface AudioBatchParsed {
   }>;
   keywords: Array<{ word: string; weight: number; speaker?: string }>;
   highlightCandidates: Array<{
+    startUttId?: string;
+    endUttId?: string;
     origStartSec: number;
     origEndSec: number;
     title: string;
@@ -276,7 +290,7 @@ export async function readSseChatStream(
   };
 }
 
-/** 调用 OpenAI 兼容 /chat/completions 接口（默认 SSE 流式防长音频 ECONNRESET，支持外部取消信号） */
+/** 调用 OpenAI 兼容 /chat/completions 接口（默认 SSE 流式防长音频 ECONNRESET，支持思考强度与自动降级） */
 async function callChatCompletion(options: {
   baseUrl: string;
   apiKey: string;
@@ -284,6 +298,8 @@ async function callChatCompletion(options: {
   messages: unknown[];
   timeoutMs?: number;
   stream?: boolean;
+  temperature?: number;
+  reasoningEffort?: "" | "low" | "medium" | "high";
   maxAttempts?: number;
   signal?: AbortSignal;
 }): Promise<ChatCompletionResult> {
@@ -292,6 +308,8 @@ async function callChatCompletion(options: {
   const useStream = options.stream ?? true;
   const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
   let includeStreamOptions = useStream;
+  let reasoningEffort = options.reasoningEffort || "";
+  let compatDowngrades = 0;
 
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -302,8 +320,11 @@ async function callChatCompletion(options: {
       const reqBody: Record<string, unknown> = {
         model: options.model,
         messages: options.messages,
-        temperature: 0.4,
+        temperature: options.temperature ?? 0.4,
       };
+      if (reasoningEffort) {
+        reqBody.reasoning_effort = reasoningEffort;
+      }
       if (useStream) {
         reqBody.stream = true;
         if (includeStreamOptions) {
@@ -335,15 +356,20 @@ async function callChatCompletion(options: {
         } catch {
           if (text) msg = `${msg}: ${text.slice(0, 200)}`;
         }
-        // 兼容个别不支持 stream_options 的第三方中转，降级重试一次
-        if (
-          res.status === 400 &&
-          includeStreamOptions &&
-          attempt < maxAttempts &&
-          /stream_options/i.test(text)
-        ) {
-          includeStreamOptions = false;
-          continue;
+        // 兼容不支持 reasoning_effort 或 stream_options 的第三方中转：独立于网络重试预算自动剥离后重发（即使 maxAttempts=1 也能降级）
+        if (res.status === 400 && compatDowngrades < 2) {
+          if (reasoningEffort && /reasoning/i.test(text)) {
+            reasoningEffort = "";
+            compatDowngrades += 1;
+            attempt -= 1;
+            continue;
+          }
+          if (includeStreamOptions && /stream_options/i.test(text)) {
+            includeStreamOptions = false;
+            compatDowngrades += 1;
+            attempt -= 1;
+            continue;
+          }
         }
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           throw new Error(`AI 接口拒绝请求 (${msg})`);
@@ -353,7 +379,8 @@ async function callChatCompletion(options: {
 
       const contentType = (res.headers.get("content-type") || "").toLowerCase();
       if (useStream && contentType.includes("text/event-stream")) {
-        return await readSseChatStream(res, 95_000, options.signal);
+        const idleMs = reasoningEffort === "high" ? 140_000 : 95_000;
+        return await readSseChatStream(res, idleMs, options.signal);
       }
 
       const text = await res.text();
@@ -430,21 +457,58 @@ function normalizeCategory(raw: unknown): RecapHighlightCategory {
   return "moment";
 }
 
-/** 构造单批紧凑音频的原声理解提示词（含原片时间映射 + 可选的上一批只读前情提要实现跨批无缝衔接） */
+function formatCompactSlotClock(sec: number): string {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const r = (s % 60).toFixed(1).padStart(4, "0");
+  return `${String(m).padStart(2, "0")}:${r}`;
+}
+
+/** 构造单批紧凑音频的原声理解提示词（精确物理开麦时间槽对齐 + 开黑词典 + 可选上一批前情提要） */
 function buildBatchPrompt(
   batch: CompactAudioBatch,
   totalBatches?: number,
-  prevContext?: PrevBatchContext
+  prevContext?: PrevBatchContext,
+  options?: { activeSpeakers?: string[]; customGlossary?: string }
 ): string {
-  const segLines = batch.segments
-    .map((s) => {
-      const tags: string[] = [];
-      if (s.isClipping) tags.push("爆麦");
-      if (s.isOverlap) tags.push("多人叠麦");
-      tags.push(`峰值${s.peakDb}dB`);
-      return `- 音频内 [${formatClockSec(s.compactStartSec)}-${formatClockSec(s.compactEndSec)}] => 原片秒数 [${s.origStartSec}s - ${s.origEndSec}s] | 说话人: ${s.speakers.join("、")} | ${tags.join(" ")}`;
-    })
-    .join("\n");
+  const allMicSlots: RecapMicSlot[] = [];
+  for (const seg of batch.segments) {
+    if (seg.micSlots && seg.micSlots.length > 0) {
+      allMicSlots.push(...seg.micSlots);
+    }
+  }
+  const hasMicSlots = allMicSlots.length > 0;
+
+  const speakerSet = new Set<string>(options?.activeSpeakers || []);
+  for (const seg of batch.segments) {
+    for (const sp of seg.speakers) speakerSet.add(sp);
+  }
+  const glossaryText = buildGlossaryPromptBlock(
+    Array.from(speakerSet),
+    options?.customGlossary
+  );
+  const glossaryBlock = glossaryText ? `\n【本场成员与开黑词典】\n${glossaryText}\n` : "";
+
+  const timingSection = hasMicSlots
+    ? `【TS3 服务端物理捕获的逐句精确开麦时间槽（100% 物理准确，严禁猜错说话人）】\n` +
+      allMicSlots
+        .map((sl) => {
+          const tags: string[] = [];
+          if (sl.isClipping) tags.push("爆麦");
+          if (sl.isOverlap) tags.push("叠麦");
+          return `- [${sl.id}] 音频 ${formatCompactSlotClock(sl.compactStartSec)}-${formatCompactSlotClock(sl.compactEndSec)} => 原片 ${sl.origStartSec}s-${sl.origEndSec}s | ${sl.speaker}${tags.length ? ` (${tags.join(",")})` : ""}`;
+        })
+        .join("\n")
+    : `【原片时间段与说话人映射】\n` +
+      batch.segments
+        .map((s) => {
+          const tags: string[] = [];
+          if (s.isClipping) tags.push("爆麦");
+          if (s.isOverlap) tags.push("多人叠麦");
+          tags.push(`峰值${s.peakDb}dB`);
+          return `- 音频内 [${formatClockSec(s.compactStartSec)}-${formatClockSec(s.compactEndSec)}] => 原片秒数 [${s.origStartSec}s - ${s.origEndSec}s] | 说话人: ${s.speakers.join("、")} | ${tags.join(" ")}`;
+        })
+        .join("\n");
 
   const batchLabel =
     totalBatches && totalBatches > 0
@@ -463,43 +527,55 @@ function buildBatchPrompt(
       ? `\n【上一段前情提要（仅供衔接代词、伏笔与内部梗，请勿重复输出到本批 entries 中）】\n${prevParts.join("\n")}\n`
       : "";
 
-  return `你是一个幽默懂梗的 TeamSpeak 开黑语音观察员。下面是一段拼接后的紧凑开黑语音（${batchLabel}，纯人声时长 ${batch.durationSec} 秒），已剔除大段静音，且每一段在原完整录音中的对应秒数和说话人如下：
-${segLines}
+  const slotEntryField = hasMicSlots
+    ? `      "uttId": "对应上方物理开麦槽 ID，如 utt-1234（若一句跨同人相邻两槽填首槽 ID）",\n`
+    : "";
+  const slotHlFields = hasMicSlots
+    ? `      "startUttId": "高光起始铺垫句的 uttId",\n      "endUttId": "高光包袱说完/笑声收尾那句的 uttId",\n`
+    : "";
+
+  return `你是一个精准且懂梗的 TeamSpeak 开黑语音观察员。下面是一段拼接后的紧凑开黑语音（${batchLabel}，纯人声时长 ${batch.durationSec} 秒），已剔除大段静音：
+${glossaryBlock}
+${timingSection}
 ${prevBlock}
 请直接认真听原声（注意捕捉笑声、破防颤音、叹气、阴阳怪气、大喊、叠麦等真实语气！），并严格输出一个纯 JSON 对象（不要任何多余解释文字），格式如下：
 {
-  "batchSummary": "60-120字概括本时间段发生了什么（含关键转折、立下的Flag/伏笔、梗与氛围变化，供整场长录音串联剧情使用）",
+  "batchSummary": "140-260字。请抓大放小：先用一句交代本时段在打什么/战局大势，再展开讲清 1-2 个最搞笑、最离谱或最有节目效果的核心事件与前因后果；果断忽略无聊的日常报点、单句碎碎念和琐碎操作，绝不要写成流水账报菜名",
   "entries": [
     {
-      "origStartSec": 12.5,
+${slotEntryField}      "origStartSec": 12.5,
       "origEndSec": 16.8,
-      "speaker": "说话人昵称",
-      "text": "简洁准确的对话内容（保持原汁原味口语和梗）",
+      "speaker": "必须严格使用对应开麦槽的 TS3 原昵称",
+      "text": "准确还原原话（结合词典纠正队友ID谐音与游戏黑话，保持口语原汁原味）",
       "emotion": "2-4字真实语气情绪标签，如：爆笑/红温破防/阴阳怪气/叹气无奈/兴奋激动/紧张/平静"
     }
   ],
   "keywords": [
-    { "word": "有意思的高频词或游戏黑话（2-6字，剔除嗯啊那个然后等虚词）", "weight": 3, "speaker": "说话人昵称" }
+    { "word": "本段有意思的专属梗词或游戏专词（2-6字，严禁填我操/卧槽/不是/哥们儿/这个/那个等口头禅或脏话）", "weight": 4, "speaker": "说话人TS3原昵称" }
   ],
   "highlightCandidates": [
     {
-      "origStartSec": 12.0,
-      "origEndSec": 22.0,
-      "title": "6-14字有梗的高光标题",
-      "reason": "1句简短说明为什么精彩（基于真实听到的语气或笑点）",
+${slotHlFields}      "origStartSec": 12.0,
+      "origEndSec": 28.0,
+      "title": "6-14字有梗且好懂的高光标题",
+      "reason": "1句具体说明铺垫与笑点（基于真实听到的语气或反转）",
       "category": "funny|rage|quote|chaos|moment",
       "speakers": ["说话人A"]
     }
   ]
 }
 
-要求：
-1. origStartSec 和 origEndSec 必须使用上面映射表里的【原片秒数】（数字，单位秒），以便后端精准剪辑原录音。
-2. 输出尽量紧凑精炼但要覆盖从开头到结尾的每一段核心对话，highlightCandidates 本批最多挑 0-4 个真正值得剪辑回放的名场面（没亮点可返回空数组）。
+铁律：
+1. ${
+    hasMicSlots
+      ? "必须逐条对照【物理开麦时间槽】填写 uttId 与对应 speaker，忽略纯呼吸/键盘杂音槽，绝不要把几十秒的多句话合并塞进同一个大区间时间戳！"
+      : "origStartSec 和 origEndSec 必须使用上面映射表里的【原片秒数】（数字，单位秒），尽量细粒度切分每句起止时间。"
+  }
+2. 覆盖从开头到结尾每一段有效对话（不要偷懒丢掉段尾对话）；highlightCandidates 本批挑 0-5 个真正值得剪辑回放的名场面（没亮点返回空数组），务必保证从铺垫开头到核心包袱与笑声收尾完整包住（10-55秒自然收尾），绝不在笑点出来前截断。
 3. 严格合法 JSON，不要包含注释。`;
 }
 
-/** 独立可复用的单批原生音频分析函数（严禁将截断/损坏 JSON 写入缓存；支持前情提要与外部取消信号） */
+/** 独立可复用的单批原生音频分析函数（物理开麦槽锁定说话人与精确时间戳；严禁将截断 JSON 写入缓存） */
 export async function analyzeCompactAudioBatch(options: {
   baseUrl: string;
   apiKey: string;
@@ -507,18 +583,24 @@ export async function analyzeCompactAudioBatch(options: {
   batch: CompactAudioBatch;
   totalBatches?: number;
   prevContext?: PrevBatchContext;
+  activeSpeakers?: string[];
+  customGlossary?: string;
   timeoutMs?: number;
   maxAttempts?: number;
   signal?: AbortSignal;
 }): Promise<RecapCachedAudioBatch> {
   const { batch } = options;
-  const prompt = buildBatchPrompt(batch, options.totalBatches, options.prevContext);
+  const prompt = buildBatchPrompt(batch, options.totalBatches, options.prevContext, {
+    activeSpeakers: options.activeSpeakers,
+    customGlossary: options.customGlossary,
+  });
   const b64 = batch.audioBuffer.toString("base64");
 
   const res = await callChatCompletion({
     baseUrl: options.baseUrl,
     apiKey: options.apiKey,
     model: options.model,
+    temperature: 0.3,
     messages: [
       {
         role: "user",
@@ -556,13 +638,24 @@ export async function analyzeCompactAudioBatch(options: {
     throw new AudioBatchTruncatedError(`第 ${batch.batchIndex + 1} 批音频返回结构异常`);
   }
 
+  const slotMap = new Map<string, RecapMicSlot>();
+  const orderedSlots: RecapMicSlot[] = [];
+  for (const seg of batch.segments) {
+    if (seg.micSlots) {
+      for (const sl of seg.micSlots) {
+        slotMap.set(sl.id, sl);
+        orderedSlots.push(sl);
+      }
+    }
+  }
+
   const entries: RecapCachedAudioBatch["entries"] = [];
   const keywords: RecapCachedAudioBatch["keywords"] = [];
   const highlightCandidates: RecapCachedAudioBatch["highlightCandidates"] = [];
   let batchSummary = "";
 
   if (typeof parsed.batchSummary === "string") {
-    batchSummary = parsed.batchSummary.trim().slice(0, 220);
+    batchSummary = parsed.batchSummary.trim().slice(0, 480);
   }
   const minAllowedSec = Math.max(0, batch.windowStartSec - 5);
   const maxAllowedSec = batch.windowEndSec + 5;
@@ -570,26 +663,43 @@ export async function analyzeCompactAudioBatch(options: {
   if (Array.isArray(parsed.entries)) {
     for (const e of parsed.entries) {
       if (!e || typeof e.text !== "string" || !e.text.trim()) continue;
-      const rawS = Number(e.origStartSec);
-      const rawE = Number(e.origEndSec);
-      const origStartSec = Number.isFinite(rawS)
-        ? Math.max(minAllowedSec, Math.min(maxAllowedSec, rawS))
-        : batch.segments[0]?.origStartSec || 0;
-      const origEndSec = Number.isFinite(rawE)
-        ? Math.max(origStartSec, Math.min(maxAllowedSec, rawE))
-        : Math.max(origStartSec, batch.segments[0]?.origEndSec || origStartSec);
-      entries.push({
-        origStartSec: Number(origStartSec.toFixed(2)),
-        origEndSec: Number(origEndSec.toFixed(2)),
-        speaker: String(e.speaker || batch.segments[0]?.speakers[0] || "成员"),
-        text: e.text.trim(),
-        emotion: String(e.emotion || "平静").trim(),
-      });
+      const uttId = typeof e.uttId === "string" && e.uttId.trim() ? e.uttId.trim() : undefined;
+      const matchedSlot = uttId ? slotMap.get(uttId) : undefined;
+
+      if (matchedSlot) {
+        // 物理开麦槽锁定精确说话人与 0.01s 精确起止时间
+        entries.push({
+          uttId: matchedSlot.id,
+          origStartSec: matchedSlot.origStartSec,
+          origEndSec: matchedSlot.origEndSec,
+          speaker: matchedSlot.speaker,
+          text: e.text.trim(),
+          emotion: String(e.emotion || "平静").trim(),
+        });
+      } else {
+        const rawS = Number(e.origStartSec);
+        const rawE = Number(e.origEndSec);
+        const origStartSec = Number.isFinite(rawS)
+          ? Math.max(minAllowedSec, Math.min(maxAllowedSec, rawS))
+          : batch.segments[0]?.origStartSec || 0;
+        const origEndSec = Number.isFinite(rawE)
+          ? Math.max(origStartSec, Math.min(maxAllowedSec, rawE))
+          : Math.max(origStartSec, batch.segments[0]?.origEndSec || origStartSec);
+        entries.push({
+          // 仅保留在本批 slotMap 校验通过的 uttId；丢弃模型跨批幻觉 ID，避免全局合并时覆盖无关说话人
+          uttId: undefined,
+          origStartSec: Number(origStartSec.toFixed(2)),
+          origEndSec: Number(origEndSec.toFixed(2)),
+          speaker: String(e.speaker || batch.segments[0]?.speakers[0] || "成员"),
+          text: e.text.trim(),
+          emotion: String(e.emotion || "平静").trim(),
+        });
+      }
     }
   }
   if (Array.isArray(parsed.keywords)) {
     for (const kw of parsed.keywords) {
-      if (kw?.word) {
+      if (kw?.word && !isStopwordOrProfanity(String(kw.word))) {
         keywords.push({
           word: String(kw.word).trim(),
           weight: Math.max(1, Math.min(10, Number(kw.weight) || 2)),
@@ -601,13 +711,38 @@ export async function analyzeCompactAudioBatch(options: {
   if (Array.isArray(parsed.highlightCandidates)) {
     for (const hc of parsed.highlightCandidates) {
       if (!hc || typeof hc.title !== "string") continue;
+      const startSlot =
+        typeof hc.startUttId === "string" ? slotMap.get(hc.startUttId.trim()) : undefined;
+      const endSlot =
+        typeof hc.endUttId === "string" ? slotMap.get(hc.endUttId.trim()) : undefined;
+      const origStartSec = startSlot
+        ? startSlot.origStartSec
+        : Math.max(0, Number(hc.origStartSec) || 0);
+      const origEndSec = endSlot
+        ? Math.max(origStartSec + 1, endSlot.origEndSec)
+        : Math.max(origStartSec + 1, Number(hc.origEndSec) || origStartSec + 10);
+
+      let speakers = Array.isArray(hc.speakers) ? hc.speakers.map(String) : [];
+      if (orderedSlots.length > 0 && (startSlot || endSlot)) {
+        const slotSpeakers = Array.from(
+          new Set(
+            orderedSlots
+              .filter((s) => s.origEndSec >= origStartSec && s.origStartSec <= origEndSec)
+              .map((s) => s.speaker)
+          )
+        );
+        if (slotSpeakers.length > 0) speakers = slotSpeakers;
+      }
+
       highlightCandidates.push({
-        origStartSec: Math.max(0, Number(hc.origStartSec) || 0),
-        origEndSec: Math.max(0, Number(hc.origEndSec) || 0),
+        startUttId: startSlot?.id,
+        endUttId: endSlot?.id,
+        origStartSec: Number(origStartSec.toFixed(2)),
+        origEndSec: Number(origEndSec.toFixed(2)),
         title: hc.title.trim(),
         reason: String(hc.reason || "").trim(),
         category: normalizeCategory(hc.category),
-        speakers: Array.isArray(hc.speakers) ? hc.speakers.map(String) : [],
+        speakers,
       });
     }
   }
@@ -650,7 +785,7 @@ function mergeSplitBatchResults(
     promptTokens: first.promptTokens + second.promptTokens,
     completionTokens: first.completionTokens + second.completionTokens,
     totalTokens: first.totalTokens + second.totalTokens,
-    batchSummary: summaries.length > 0 ? summaries.join(" ").slice(0, 240) : undefined,
+    batchSummary: summaries.length > 0 ? summaries.join("\n").slice(0, 520) : undefined,
     entries: [...first.entries, ...second.entries].sort((a, b) => a.origStartSec - b.origStartSec),
     keywords: [...first.keywords, ...second.keywords],
     highlightCandidates: [...first.highlightCandidates, ...second.highlightCandidates],
@@ -794,18 +929,433 @@ export function buildBalancedTranscriptDigest(
   return outSections.join("\n");
 }
 
-/** 构造整场开黑战报最终汇总 Prompt */
+/** 清理历史录音中可能混入的音乐 Bot（如切歌改名后的 🎵 歌名）并重新归一化人类成员占比 */
+export function sanitizeSessionBots(session: RecapSessionDetail): {
+  utterances: RecapUtterance[];
+  speakerStats: RecapSpeakerStat[];
+  speakers: string[];
+  interactions: RecapSessionDetail["interactions"];
+  timeline: RecapSessionDetail["timeline"];
+  removedBotSpeakers: string[];
+} {
+  const statBySpeaker = new Map<string, RecapSpeakerStat>();
+  for (const s of session.speakerStats) {
+    statBySpeaker.set(s.speaker, s);
+  }
+  const songTitlePrefixes = new Set<string>();
+  for (const sm of session.songMarks || []) {
+    const clean = (sm.title || "").trim().toLowerCase();
+    if (clean) songTitlePrefixes.add(clean);
+  }
+
+  const removedSet = new Set<string>();
+  const isBot = (name: string, uid?: string) => {
+    if (isIgnoredRecapSpeaker(name, { uid, allowLegacyMusicPrefix: false })) {
+      removedSet.add(name);
+      return true;
+    }
+    // 针对历史旧档中切歌改名残留的 `🎵 <歌名>`：仅当命中点歌记录或发言量极低（<=5句且<120s）时才判定为音乐 Bot，避免误伤名字带音符的真人玩家
+    const trimmed = (name || "").trim();
+    if (/^🎵\s+\S/u.test(trimmed)) {
+      const afterNote = trimmed.replace(/^🎵\s+/u, "").trim().toLowerCase();
+      const st = statBySpeaker.get(name);
+      const matchesSong =
+        afterNote.length >= 2 &&
+        Array.from(songTitlePrefixes).some(
+          (title) => title.startsWith(afterNote) || afterNote.startsWith(title)
+        );
+      const looksLikeLeak = !st || (st.utteranceCount <= 5 && st.speakingSec < 120);
+      if (matchesSong || looksLikeLeak) {
+        removedSet.add(name);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 先剥离历史派生合成句，确保物理发言基准干净、重复分析 100% 幂等
+  const utterances = session.utterances.filter(
+    (u) => !isSyntheticUtteranceId(u.id) && !isBot(u.speaker, u.uid)
+  );
+  const rawStats = session.speakerStats.filter((s) => !isBot(s.speaker, s.uid));
+  const totalSec = rawStats.reduce((sum, s) => sum + s.speakingSec, 0);
+  const speakerStats: RecapSpeakerStat[] = rawStats
+    .map((s) => ({
+      ...s,
+      speakingRatio:
+        totalSec > 0 ? Number(((s.speakingSec / totalSec) * 100).toFixed(1)) : s.speakingRatio,
+    }))
+    .sort((a, b) => b.speakingSec - a.speakingSec);
+  const speakers = speakerStats.map((s) => s.speaker);
+  const interactions = session.interactions.filter(
+    (i) => !isBot(i.from) && !isBot(i.to)
+  );
+  const timeline = session.timeline.map((pt) => {
+    const cleanSp = pt.speakers.filter((sp) => !isBot(sp));
+    return cleanSp.length === pt.speakers.length
+      ? pt
+      : { ...pt, speakers: cleanSp, activeCount: Math.min(pt.activeCount, cleanSp.length) };
+  });
+
+  return {
+    utterances,
+    speakerStats,
+    speakers,
+    interactions,
+    timeline,
+    removedBotSpeakers: Array.from(removedSet),
+  };
+}
+
+/** 按时间分段分层整理高光候选，避免超长 6 小时录音里 160 条候选堆在一起导致后半夜被模型忽视 */
+function buildStratifiedCandidateDigest(
+  candidates: AudioBatchParsed["highlightCandidates"],
+  durationSec: number
+): string {
+  if (candidates.length === 0) {
+    return "无候选（可从下方对话时间轴中自行挑选最值得回听的片段）";
+  }
+  const sorted = [...candidates].sort((a, b) => a.origStartSec - b.origStartSec);
+  if (sorted.length <= 28 || durationSec < 1800) {
+    return sorted
+      .map(
+        (c, i) =>
+          `${i + 1}. [${formatClockSec(c.origStartSec)}~${formatClockSec(c.origEndSec)} | ${c.origStartSec}s-${c.origEndSec}s] (${c.category}) ${c.title} | ${c.speakers.join("、")} | ${c.reason}`
+      )
+      .join("\n");
+  }
+
+  const bucketSec = durationSec > 7200 ? 3600 : 1800;
+  const bucketCount = Math.max(2, Math.ceil(durationSec / bucketSec));
+  const perBucketMax = Math.max(6, Math.min(12, Math.floor(64 / bucketCount)));
+
+  const blocks: string[] = [];
+  let seq = 1;
+  for (let b = 0; b < bucketCount; b++) {
+    const bs = b * bucketSec;
+    const be = Math.min(durationSec, (b + 1) * bucketSec);
+    const inBucket = sorted.filter((c) => c.origStartSec >= bs && c.origStartSec < be);
+    if (inBucket.length === 0) continue;
+
+    // 若该小时候选超过上限，按时间均匀抽样保留，确保前中后段全覆盖
+    let picked = inBucket;
+    if (inBucket.length > perBucketMax) {
+      picked = [];
+      const step = inBucket.length / perBucketMax;
+      for (let k = 0; k < perBucketMax; k++) {
+        picked.push(inBucket[Math.min(inBucket.length - 1, Math.floor(k * step))]);
+      }
+    }
+
+    const lines = picked.map((c) => {
+      const idx = seq++;
+      return `  ${idx}. [${formatClockSec(c.origStartSec)}~${formatClockSec(c.origEndSec)} | ${c.origStartSec}s-${c.origEndSec}s] (${c.category}) ${c.title} | ${c.speakers.join("、")} | ${c.reason}`;
+    });
+    blocks.push(`--- 时段 ${formatClockSec(bs)} ~ ${formatClockSec(be)}（共 ${inBucket.length} 个候选）---\n${lines.join("\n")}`);
+  }
+  return blocks.join("\n");
+}
+
+/** 根据场次时长计算合理的自动高光精选目标数量 */
+export function getTargetHighlightRange(durationSec: number): { min: number; max: number } {
+  if (durationSec < 120) return { min: 1, max: 2 };
+  if (durationSec < 900) return { min: 2, max: 4 };
+  if (durationSec < 3600) return { min: 4, max: 6 };
+  if (durationSec < 10800) return { min: 6, max: 9 };
+  return { min: 8, max: 12 };
+}
+
+/** 将 AI 选出的高光起止秒精准对齐到真实对话句边界（铺垫前留 0.9s，笑声收尾后留 1.5s，绝不在笑点中间截断） */
+export function snapHighlightBounds(
+  spec: { startSec: number; endSec: number; startUttId?: string; endUttId?: string },
+  utterances: ReadonlyArray<RecapUtterance>,
+  totalDurationSec: number
+): { startSec: number; endSec: number; speakers: string[] } {
+  const uttById = new Map<string, RecapUtterance>();
+  for (const u of utterances) uttById.set(u.id, u);
+
+  let start = Math.max(0, Math.min(totalDurationSec - 1, Number(spec.startSec) || 0));
+  let end = Math.max(start + 2, Math.min(totalDurationSec, Number(spec.endSec) || start + 14));
+
+  const startU = spec.startUttId ? uttById.get(spec.startUttId) : undefined;
+  const endU = spec.endUttId ? uttById.get(spec.endUttId) : undefined;
+  if (startU) start = startU.startSec;
+  if (endU) end = Math.max(start + 1.5, endU.endSec);
+
+  if (!startU || !endU) {
+    // 找覆盖该选区的首尾真实说话句，确保整句说完再收刀
+    const overlapping = utterances.filter((u) => u.endSec >= start - 1.5 && u.startSec <= end + 1.5);
+    if (overlapping.length > 0) {
+      if (!startU) {
+        const first = overlapping[0];
+        if (start - first.startSec >= 0 && start - first.startSec <= 4.0) {
+          start = first.startSec;
+        }
+      }
+      if (!endU) {
+        const last = overlapping[overlapping.length - 1];
+        if (last.endSec - end >= 0 && last.endSec - end <= 5.0) {
+          end = last.endSec;
+        }
+      }
+    }
+  }
+
+  // 智能剔除高光内部的超长冷场静音（>11.5s 空档）：拆成若干密集对话岛，保留最密集精彩的一段，绝不让听众干等 20 秒死寂
+  const insideUtts = utterances
+    .filter((u) => u.endSec >= start - 0.5 && u.startSec <= end + 0.5)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  if (insideUtts.length >= 2) {
+    const clusters: RecapUtterance[][] = [[insideUtts[0]]];
+    let clusterEnd = insideUtts[0].endSec;
+    for (let i = 1; i < insideUtts.length; i++) {
+      const u = insideUtts[i];
+      if (u.startSec - clusterEnd > 11.5) {
+        clusters.push([u]);
+        clusterEnd = u.endSec;
+      } else {
+        clusters[clusters.length - 1].push(u);
+        if (u.endSec > clusterEnd) clusterEnd = u.endSec;
+      }
+    }
+    if (clusters.length > 1) {
+      const scoreCluster = (cl: RecapUtterance[]) => {
+        const speechSec = cl.reduce((sum, x) => sum + Math.max(0.3, x.endSec - x.startSec), 0);
+        const voicedCount = cl.filter((x) => Boolean(x.text && x.text.trim())).length;
+        const hotCount = cl.filter((x) => x.isClipping || x.isOverlap).length;
+        return speechSec * 2 + voicedCount * 2.2 + cl.length * 0.8 + hotCount * 1.5;
+      };
+      let best = clusters[0];
+      let bestScore = scoreCluster(best);
+      for (let i = 1; i < clusters.length; i++) {
+        const sc = scoreCluster(clusters[i]);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = clusters[i];
+        }
+      }
+      start = best[0].startSec;
+      end = Math.max(...best.map((x) => x.endSec));
+    }
+  }
+
+  // 自然铺垫与余韵：前 0.9s，后 1.5s；最长 58s 避免无休止拖沓
+  let finalStart = Math.max(0, Number((start - 0.9).toFixed(2)));
+  let finalEnd = Math.min(totalDurationSec, Number((end + 1.5).toFixed(2)));
+  if (finalEnd - finalStart < 5) {
+    finalEnd = Math.min(totalDurationSec, Number((finalStart + 6).toFixed(2)));
+  }
+  if (finalEnd - finalStart > 58) {
+    // 超出 58s 时尽量保留尾部核心包袱（从后往前截取 58s，但优先对齐到完整句开头）
+    const targetStart = finalEnd - 58;
+    const firstAfter = utterances.find((u) => u.startSec >= targetStart - 1 && u.startSec < finalEnd - 8);
+    finalStart = Math.max(0, Number(((firstAfter ? firstAfter.startSec : targetStart) - 0.6).toFixed(2)));
+    if (finalEnd - finalStart > 60) {
+      finalEnd = Number((finalStart + 58).toFixed(2));
+    }
+  }
+
+  const speakers = Array.from(
+    new Set(
+      utterances
+        .filter((u) => u.endSec >= finalStart && u.startSec <= finalEnd)
+        .map((u) => u.speaker)
+    )
+  );
+  return { startSec: finalStart, endSec: finalEnd, speakers };
+}
+
+/**
+ * 零丢句对话回填器：
+ * 1. 优先按物理 uttId 精确绑定（同一 uttId 被 AI 拆成多句时生成有序子句保留全部内容）
+ * 2. 无 uttId 的旧缓存/补充句按最大时间重叠度匹配
+ * 3. 仍未匹配但有效的 AI 对话作为合成语音段保留，确保 100% 听到的原话在逐字稿中可搜可听！
+ */
+export function mergeEntriesIntoUtterances(
+  baseUtterances: ReadonlyArray<RecapUtterance>,
+  allEntries: ReadonlyArray<RecapCachedAudioBatch["entries"][number]>,
+  speakerCount: number,
+  removedBotSpeakers?: ReadonlySet<string>
+): RecapUtterance[] {
+  // 严格从物理 TS3 发言重建，剥离旧次运行遗留的派生子句(#2)/合成句(ai-utt-)，保证重复复用缓存 100% 幂等零膨胀
+  const result: RecapUtterance[] = baseUtterances
+    .filter((u) => !isSyntheticUtteranceId(u.id))
+    .map((u) => ({
+      ...u,
+      text: undefined,
+      emotion: undefined,
+      emotionKey: undefined,
+    }));
+  const uttById = new Map<string, RecapUtterance>();
+  for (const u of result) uttById.set(u.id, u);
+
+  const isIgnoredEntrySpeaker = (speaker: string) =>
+    Boolean(removedBotSpeakers?.has(speaker)) ||
+    isIgnoredRecapSpeaker(speaker, { allowLegacyMusicPrefix: false });
+
+  const usedEntryIndices = new Set<number>();
+  const uttIdUsageCount = new Map<string, number>();
+  const extras: RecapUtterance[] = [];
+
+  // Pass 1：精确 uttId 物理绑定（支持跨批尾段 ~tail 归并回原物理槽位）
+  for (let idx = 0; idx < allEntries.length; idx++) {
+    const e = allEntries[idx];
+    if (!e.uttId || !e.text?.trim() || isIgnoredEntrySpeaker(e.speaker)) continue;
+    const baseId = e.uttId.endsWith("~tail") ? e.uttId.slice(0, -5) : e.uttId;
+    const target = uttById.get(baseId);
+    if (!target) continue;
+    usedEntryIndices.add(idx);
+    const seen = uttIdUsageCount.get(baseId) || 0;
+    uttIdUsageCount.set(baseId, seen + 1);
+    if (seen === 0) {
+      target.text = e.text.trim();
+      target.emotion = e.emotion;
+      target.emotionKey = classifyEmotion(e.emotion);
+    } else {
+      // 同一物理长句被拆成多条时保留为有序子句，优先使用校验在槽位区间内的真实起点秒数
+      const rawStart =
+        Number.isFinite(e.origStartSec) &&
+        e.origStartSec >= target.startSec &&
+        e.origStartSec <= target.endSec
+          ? e.origStartSec
+          : Math.min(target.endSec, target.startSec + seen * 0.2);
+      extras.push({
+        ...target,
+        id: `${target.id}#${seen + 1}`,
+        startSec: Number(rawStart.toFixed(2)),
+        text: e.text.trim(),
+        emotion: e.emotion,
+        emotionKey: classifyEmotion(e.emotion),
+      });
+    }
+  }
+
+  // Pass 2：无 uttId 或未直接命中的条目按时间重叠度回填剩余空槽（绝不让被净化 Bot 的旧缓存歌词覆盖真人发言）
+  for (const u of result) {
+    if (u.text) continue;
+    let bestIdx = -1;
+    let bestScore = -Infinity;
+    for (let idx = 0; idx < allEntries.length; idx++) {
+      if (usedEntryIndices.has(idx)) continue;
+      const e = allEntries[idx];
+      if (isIgnoredEntrySpeaker(e.speaker)) continue;
+      if (e.speaker !== u.speaker && speakerCount > 1) continue;
+      const overlap = Math.min(u.endSec, e.origEndSec) - Math.max(u.startSec, e.origStartSec);
+      const startDist = Math.abs(u.startSec - e.origStartSec);
+      if (overlap <= -1.2 && startDist > 1.2) continue;
+      const score = overlap * 10 - startDist;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx >= 0) {
+      usedEntryIndices.add(bestIdx);
+      const matched = allEntries[bestIdx];
+      u.text = matched.text.trim();
+      u.emotion = matched.emotion;
+      u.emotionKey = classifyEmotion(matched.emotion);
+    }
+  }
+
+  // Pass 3：仍未对齐到物理槽的有效 AI 对话保留为合成句，杜绝漏句
+  let syntheticSeq = 1;
+  for (let idx = 0; idx < allEntries.length; idx++) {
+    if (usedEntryIndices.has(idx)) continue;
+    const e = allEntries[idx];
+    const cleanText = (e.text || "").trim();
+    if (cleanText.length < 2) continue;
+    if (isIgnoredEntrySpeaker(e.speaker)) continue;
+    const startSec = Number(Math.max(0, e.origStartSec).toFixed(2));
+    const endSec = Number(Math.max(startSec + 0.5, e.origEndSec).toFixed(2));
+    extras.push({
+      id: `ai-utt-${syntheticSeq++}`,
+      speaker: e.speaker,
+      startSec,
+      endSec,
+      durationSec: Number((endSec - startSec).toFixed(2)),
+      avgDb: -24,
+      peakDb: -12,
+      isClipping: false,
+      isOverlap: false,
+      text: cleanText,
+      emotion: e.emotion,
+      emotionKey: classifyEmotion(e.emotion),
+    });
+  }
+
+  return [...result, ...extras].sort(
+    (a, b) => a.startSec - b.startSec || a.id.localeCompare(b.id)
+  );
+}
+
+/** 为成员最佳金句在原声逐字稿中反查精确起始秒数（严格限定本人发言 + 足够重合度，宁缺毋滥绝不跳错句） */
+export function findBestQuoteSec(
+  speaker: string,
+  bestQuote: string,
+  utterances: ReadonlyArray<RecapUtterance>
+): number | undefined {
+  const norm = (s: string) => s.replace(/[\s，。！？、；：“”"'.,!?;:（）()…—\-]/g, "").toLowerCase();
+  const target = norm(bestQuote || "");
+  if (target.length < 3) return undefined;
+
+  // 严格限定在说话人本人原话中匹配，绝不跨人误跳
+  const candidates = utterances.filter((u) => u.text && u.speaker === speaker);
+  if (candidates.length === 0) return undefined;
+
+  let bestSec: number | undefined;
+  let bestScore = 0;
+
+  for (const u of candidates) {
+    const txt = norm(u.text || "");
+    if (txt.length < 3) continue;
+    if (txt.includes(target)) {
+      const ratio = target.length / txt.length;
+      const score = 0.78 + ratio * 0.22;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSec = u.startSec;
+      }
+      continue;
+    }
+    // 反向包含仅在原话足够长且覆盖目标金句至少 45% 时才认可（防止单字/短词误中）
+    if (txt.length >= 4 && target.includes(txt) && txt.length / target.length >= 0.45) {
+      const ratio = txt.length / target.length;
+      const score = 0.65 + ratio * 0.25;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSec = u.startSec;
+      }
+      continue;
+    }
+    // 计算 2-gram 重合度（要求足够高置信度）
+    const grams = new Set<string>();
+    for (let i = 0; i < target.length - 1; i++) grams.add(target.slice(i, i + 2));
+    let hit = 0;
+    for (const g of grams) {
+      if (txt.includes(g)) hit++;
+    }
+    const score = grams.size > 0 ? hit / grams.size : 0;
+    if (score >= 0.55 && score > bestScore) {
+      bestScore = score;
+      bestSec = u.startSec;
+    }
+  }
+  return bestSec !== undefined ? Number(bestSec.toFixed(1)) : undefined;
+}
+
+/** 构造整场开黑战报最终汇总 Prompt（全时段均衡覆盖 + 阶段故事流 + 弹性高光 + 干净词云） */
 function buildSessionSummaryPrompt(
   session: RecapSessionDetail,
   batchSummaries: string[],
   balancedTranscript: string,
-  candidates: AudioBatchParsed["highlightCandidates"]
+  candidates: AudioBatchParsed["highlightCandidates"],
+  customGlossary?: string
 ): string {
   const speakerSummary = session.speakerStats
     .map((s) => {
       const notes: string[] = [];
-      if (s.clippingCount >= 2) notes.push(`爆麦${s.clippingCount}次`);
-      if (s.overlapCount >= 12) notes.push("经常抢话叠麦");
+      if (s.clippingCount >= 5) notes.push(`爆麦${s.clippingCount}次`);
       return `- ${s.speaker}: 发言 ${formatClockSec(s.speakingSec)} (占比 ${s.speakingRatio}%), ${s.utteranceCount}句${notes.length > 0 ? ` · ${notes.join(" / ")}` : ""}`;
     })
     .join("\n");
@@ -825,30 +1375,46 @@ function buildSessionSummaryPrompt(
           .join("\n")
       : "本场未播放音乐";
 
-  const candidateText =
-    candidates.length > 0
-      ? candidates
-          .map(
-            (c, i) =>
-              `${i + 1}. [${formatClockSec(c.origStartSec)} / ${c.origStartSec}s - ${c.origEndSec}s] (${c.category}) ${c.title} | ${c.speakers.join("、")} | ${c.reason}`
-          )
-          .join("\n")
-      : "无候选（可从下方对话时间轴中自行挑选最值得回听的 1-3 段）";
+  const candidateText = buildStratifiedCandidateDigest(candidates, session.durationSec);
+  const hlRange = getTargetHighlightRange(session.durationSec);
+  const usePhases = session.durationSec >= 900 || batchSummaries.length >= 3;
+  const phaseCountGuide =
+    session.durationSec >= 14400
+      ? "5-7"
+      : session.durationSec >= 5400
+      ? "4-6"
+      : "3-4";
 
-  const maxHighlights = session.durationSec < 90 ? 2 : 5;
-  const isLongSession = session.durationSec >= 1200 || batchSummaries.length >= 3;
-  const summaryGuide = isLongSession
-    ? "260-520字。请用熟人老友在群里复盘的轻松口吻串起整晚从开头到结尾的经过：仅在真正换了游戏、换了大话题或气氛明显反转时自然分段（每段前可加一行 `### 简短口语小标题`，如 `### 开局先立 Flag`，绝不要用“第一幕/第二幕”舞台剧编号）；提及具体名场面或反转时，直接在句中自然附上对应时间标记 `[MM:SS]` 或 `[H:MM:SS]`（例如 `刚说完别被阴，中路草丛就蹦出五个人 [00:19]`）方便群友点击直跳原声。"
-    : "120-260字。请用熟人老友在群里复盘的轻松口吻自然写成 1-2 段舒服的话（不用硬拆小标题）；提及具体笑点或转折时，直接在句中自然附上对应时间标记 `[MM:SS]`（例如 `[00:19]`）方便群友点击直跳原声。";
+  const summaryGuide = usePhases
+    ? "100-180字整晚一句话大脉络总述（快速交代今晚玩了哪几个游戏/大致经历了哪几个大阶段，绝不和下面 chapters 重复抠细节）。"
+    : "150-320字。请用熟人老友在群里复盘的轻松口吻自然写成 1-2 段舒服的话，抓大放小把最核心的 1-2 个搞笑事件讲清前因后果，提及关键笑点时直接在句中附时间标记 `[MM:SS]`。";
 
-  return `你就像昨晚也在 TeamSpeak 语音房里一起开黑的熟人老友，现在随手帮大家写一份轻松、真实、好读的《今晚回顾》。
-写作原则：
-- **自然真实，拒绝 AI 腔**：热闹爆笑/红温反转时自然写活；平淡摸鱼吹水局就如实写得轻松有趣，绝不强行凹震惊体、不强行制造戏剧冲突、不硬玩尬梗。
-- **不说理工参数**：正文和点评里禁止念出“-18dB”“均音”这类参数，只有真的爆麦喊破音或话特别多/特别安静时才用人话顺嘴调侃。
-- **宁缺毋滥**：没有特别出圈的 MVP 可以不颁；没说出金句或口头禅的成员直接留空，绝不硬凑。
+  const chaptersField = usePhases
+    ? `  "chapters": [
+    {
+      "title": "6-16字自然口语阶段标题（按真实切换游戏/大话题划分，如：等更新先开把斗魂 / 说好打人机结果误闯真人局，严禁使用第一幕/第二幕等舞台剧编号）",
+      "startSec": 0,
+      "endSec": 2100,
+      "mood": "2-5字该阶段氛围词",
+      "summary": "150-280字该阶段复盘。必须抓大放小：交代这阶段在干嘛/胜负走势，再挑 1-2 个最出圈的梗或名场面把前因后果讲透，果断略过零碎报点与路过操作！文内自然附 2-4 处真实 [MM:SS] 或 [H:MM:SS] 点击直跳原声的时间戳。"
+    }
+  ],`
+    : `  "chapters": [],`;
 
+  const glossaryBlock = buildGlossaryPromptBlock(session.speakers, customGlossary);
+
+  return `你就像昨晚也在 TeamSpeak 语音房里一起开黑的熟人老友，现在帮大家整理一份**好读、有大局观、真正抓住重点**的《今晚开黑日报》。
+
+核心写作原则：
+1. **抓大放小，拒绝报菜名**：不要事无巨细罗列琐碎小操作，而是把真正有意思的大脉络和核心笑点写透（交代前因、铺垫、包袱和队友反应）。
+2. **全时段均衡，严禁头重脚轻**：无论这场打了 1 小时还是 6 小时，**开头、中盘、后半夜每个大阶段都必须给足合理篇幅，绝对不能把最后两三个小时压缩成两句话一笔带过！**
+3. **自然真实，不说理工参数**：拒绝震惊体、拒绝舞台剧腔调、禁止念出“-18dB”“均音”这类参数；没有出圈 MVP 时 mvp 填 null，绝不硬凑。
+4. **词云和口头禅去水提纯**：严禁把“我操/卧槽/不是/哥们儿/这个/那个/哈哈/说白了/其实”等口头禅或脏话放进 wordCloud 或 speakerWords，**必须只挑今晚专属热梗、游戏黑话、搞笑称呼，且必须是对话里真实原样说过的词（方便用户点击直搜原声）**！
+5. **人名严谨**：JSON 中 \`speaker\` / \`speakers\` 字段必须 100% 严格使用 TS3 原昵称（不可缩写或填外号）。
+
+${glossaryBlock ? `【本场成员与词典】\n${glossaryBlock}\n` : ""}
 【基础信息】
-- 频道: ${session.channelName} | 日期: ${session.dayKey} | 总时长: ${formatClockSec(session.durationSec)} (${session.durationSec}秒) | 有效人声: ${formatClockSec(session.effectiveSpeechSec)}
+- 频道: ${session.channelName} | 日期: ${session.dayKey} | 开录时间: ${formatClockInTimeZone(session.startedAt)} | 总时长: ${formatClockSec(session.durationSec)} (${session.durationSec}秒) | 有效人声: ${formatClockSec(session.effectiveSpeechSec)}
 
 【发言概况】
 ${speakerSummary || "暂无说话人统计"}
@@ -859,10 +1425,10 @@ ${interactionSummary}
 【本场播放歌单】
 ${songSummary}
 
-【全时段剧情脉络（覆盖开头到结尾每一批）】
+【全时段分段脉络（覆盖开头到结尾每一段，请务必通读到最后一段！）】
 ${batchSummaries.length > 0 ? batchSummaries.join("\n") : "无分段小结"}
 
-【高光剪辑候选】
+【分层高光剪辑候选（已按小时均衡整理）】
 ${candidateText}
 
 【全时段均匀抽样原声情绪对话稿】
@@ -871,56 +1437,62 @@ ${balancedTranscript}
 请严格输出一个纯 JSON 对象（不要任何多余说明），结构如下：
 {
   "headline": "10-24字自然贴切的标题（像朋友发群里的标题，不要强行震惊体）",
-  "subtitle": "一句轻松的话点明今晚的基调或转折",
-  "overallMood": "2-6字整体氛围词，如：欢乐互怼 / 红温翻盘 / 摸鱼吹水 / 深夜听歌",
+  "subtitle": "一句轻松的话点明今晚的基调或神转折",
+  "overallMood": "2-6字整体氛围词，如：欢乐互损 / 红温翻盘 / 摸鱼吹水 / 深夜鏖战",
   "summary": "${summaryGuide}",
+${chaptersField}
   "mvp": {
-    "speaker": "确实特别出彩或最有节目效果的成员昵称（平淡局没有明显人选时整个 mvp 字段填 null）",
+    "speaker": "确实特别出彩或最有节目效果的成员TS3原昵称（没有明显人选时填 null）",
     "title": "3-8字顺口外号",
     "reason": "一句自然真诚的理由"
   },
   "events": [
     {
       "offsetSec": 45,
-      "title": "简短事件锚点标题（挑 2-6 个真正值得回听/剪辑的关键瞬间，没那么多就不硬凑）",
+      "title": "简短关键节点标题",
       "description": "1句简短说明",
       "mood": "情绪词",
-      "speakers": ["成员A"]
+      "speakers": ["成员原昵称"]
     }
   ],
   "personas": [
     {
-      "speaker": "成员昵称",
-      "title": "3-8字贴切标签（只给发过不少言的成员起，只说一两句的留简短真实描述如：路过打招呼）",
+      "speaker": "成员TS3原昵称",
+      "title": "3-8字贴切标签",
       "badge": "1个贴切 Emoji",
       "mood": "本场常见状态",
-      "catchphrases": ["确实反复说过的词，没有就返回空数组 []"],
-      "bestQuote": "确实值得记住的一句原话，没有就返回空字符串 \"\"",
-      "roast": "1-2句像朋友聊天的自然点评，不要硬扯分贝数值"
+      "catchphrases": ["该成员原话中确实反复说过的有特色词，剔除脏话虚词，没有就 []"],
+      "bestQuote": "从上方对话稿中原样摘录他最搞笑/最经典的一句原话（尽量原字照抄以便精准定位音频），没有就留空字符串",
+      "roast": "2句像朋友聊天的自然点评，有具体梗，不要硬扯分贝数值"
     }
   ],
   "wordCloud": [
-    { "word": "对话里真实出现的高频词或热梗（便于点击直跳原声）", "weight": 10 }
+    { "word": "原话里真实出现过的今晚专属热梗/游戏词（严禁我操/哥们儿/不是等废词）", "weight": 10 }
   ],
   "speakerWords": {
-    "成员昵称": [{ "word": "原话高频词", "weight": 8 }]
+    "成员TS3原昵称": [{ "word": "该成员原话里真实说过的专属梗词", "weight": 8 }]
   },
   "selectedHighlights": [
     {
       "startSec": 12.0,
-      "endSec": 24.0,
+      "endSec": 36.0,
       "title": "6-16字自然好懂的高光标题",
-      "reason": "一句话说明为啥值得回听",
+      "reason": "一句话说明前因与笑点",
       "category": "funny|rage|quote|chaos|moment",
-      "speakers": ["成员A"]
+      "speakers": ["成员原昵称"]
     }
   ]
 }
 
-约束：
-1. summary 中嵌入的 [MM:SS] 或 [H:MM:SS] 时间戳必须来自上方真实对话时间（在 0 到 ${formatClockSec(session.durationSec)} 之间），严禁编造时间或不存在的对话。
-2. selectedHighlights 精选 1-${maxHighlights} 个最值得回听的片段，startSec/endSec 必须在 [0, ${Math.floor(session.durationSec)}] 范围内且区间互相尽量不重叠。
-3. wordCloud 给出 8-24 个对话里真实出现过的词或梗（少就少给，不硬凑），weight 取 1-10。`;
+强约束：
+1. ${
+    usePhases
+      ? `chapters 必须输出 ${phaseCountGuide} 个自然阶段，无缝覆盖从 0 秒到 ${Math.floor(session.durationSec)} 秒的完整整晚，尤其必须涵盖中后段与深夜结局！`
+      : "短场次无需拆 chapters，直接把故事写进 summary 即可。"
+  }
+2. summary 和每个 chapter.summary 中嵌入的 [MM:SS] 或 [H:MM:SS] 必须来自上方真实对话时间（0 到 ${formatClockSec(session.durationSec)} 之间），严禁编造时间。
+3. selectedHighlights 精选 **${hlRange.min}-${hlRange.max} 个**真正爆笑/高能的名场面，**必须按时间段均匀覆盖前半场、中盘与后半场（严禁只挑前半夜）**；每段 startSec ~ endSec 建议 12-52 秒，务必完整包含铺垫和笑点包袱，严禁跨越超过 10 秒的冷场静音把两段间隔很远的话拼成一条高光，区间互不重叠。
+4. wordCloud 给出 12-24 个原话里真实出现过的专属梗词（不含口水词与脏话），weight 取 1-10。`;
 }
 
 /** 构造可供下一批使用的轻量只读前情提要（0 额外音频 Token） */
@@ -951,6 +1523,8 @@ async function analyzeBatchPlanWithAutoSplit(options: {
   apiKey: string;
   model: string;
   prevContext?: PrevBatchContext;
+  activeSpeakers?: string[];
+  customGlossary?: string;
   signal?: AbortSignal;
   depth?: number;
 }): Promise<RecapCachedAudioBatch> {
@@ -964,6 +1538,8 @@ async function analyzeBatchPlanWithAutoSplit(options: {
       batch,
       totalBatches: options.totalBatches,
       prevContext: options.prevContext,
+      activeSpeakers: options.activeSpeakers,
+      customGlossary: options.customGlossary,
       timeoutMs: 480_000,
       signal: options.signal,
     });
@@ -1063,7 +1639,7 @@ export async function analyzeRecapSession(
     highestProgress = safeProgress;
     await mutateRecapSession(sessionId, (cur) => {
       cur.aiStatus = "analyzing";
-      cur.aiProgress = Math.max(cur.aiProgress || 0, safeProgress);
+      cur.aiProgress = safeProgress;
       cur.aiStage = stage;
       cur.aiError = undefined;
       extraMutate?.(cur);
@@ -1077,8 +1653,27 @@ export async function analyzeRecapSession(
   };
 
   try {
-    const snapshot = await getRecapSession(sessionId);
-    if (!snapshot) throw new Error("找不到该录制场次");
+    const rawSnapshot = await getRecapSession(sessionId);
+    if (!rawSnapshot) throw new Error("找不到该录制场次");
+    const sanitized = sanitizeSessionBots(rawSnapshot);
+    const snapshot: RecapSessionDetail =
+      sanitized.removedBotSpeakers.length > 0
+        ? {
+            ...rawSnapshot,
+            utterances: sanitized.utterances,
+            speakerStats: sanitized.speakerStats,
+            speakers: sanitized.speakers,
+            speakerCount: sanitized.speakers.length,
+            utteranceCount: sanitized.utterances.length,
+            interactions: sanitized.interactions,
+            timeline: sanitized.timeline,
+          }
+        : rawSnapshot;
+    if (sanitized.removedBotSpeakers.length > 0) {
+      console.log(
+        `[Recap] 分析前已自动净化混入的音乐 Bot: ${sanitized.removedBotSpeakers.join("、")}`
+      );
+    }
     highestProgress = Math.min(12, snapshot.aiProgress || 0);
 
     const settings = await getRuntimeSettings();
@@ -1270,6 +1865,8 @@ export async function analyzeRecapSession(
                 apiKey: settings.recapAiApiKey,
                 model: audioModel,
                 prevContext: prevCtx,
+                activeSpeakers: snapshot.speakers,
+                customGlossary: settings.recapCustomGlossary,
                 signal,
               });
               newlyBilledTokens += completedBatch.totalTokens;
@@ -1351,32 +1948,54 @@ export async function analyzeRecapSession(
           `- 第 ${i + 1} 段 [${formatClockSec(sSec)}~${formatClockSec(eSec)}]: ${c.batchSummary}`
         );
       }
-      allEntries.push(...c.entries);
-      allKeywords.push(...c.keywords);
-      allCandidates.push(...c.highlightCandidates);
+      const removedBotSet = new Set(sanitized.removedBotSpeakers);
+      const isDroppedBot = (sp?: string) =>
+        Boolean(sp && (removedBotSet.has(sp) || isIgnoredRecapSpeaker(sp, { allowLegacyMusicPrefix: false })));
+
+      allEntries.push(...c.entries.filter((e) => !isDroppedBot(e.speaker)));
+      allKeywords.push(...c.keywords.filter((kw) => !isDroppedBot(kw.speaker)));
+      allCandidates.push(
+        ...c.highlightCandidates
+          .map((hc) => ({
+            ...hc,
+            speakers: Array.isArray(hc.speakers)
+              ? hc.speakers.filter((sp) => !isDroppedBot(sp))
+              : [],
+          }))
+          .filter((hc) => hc.speakers.length > 0 || !Array.isArray(hc.speakers))
+      );
     }
 
-    // 3. 计算 6 维情绪占比、每人情绪构成与时间轴情绪点
+    // 3. 先执行零丢句逐字稿对齐，再基于同一份最终对话计算 6 维情绪（确保成员页情绪条与原声检索条数 100% 一致！）
+    const removedBotSet = new Set(sanitized.removedBotSpeakers);
+    const mergedUtterances = mergeEntriesIntoUtterances(
+      snapshot.utterances,
+      allEntries,
+      snapshot.speakerCount,
+      removedBotSet
+    );
+    const voicedUtterances = mergedUtterances.filter((u) => Boolean(u.text));
+
     const globalEmotionCounts = new Map<RecapEmotionKey, number>();
     const speakerEmotionMap = new Map<string, Map<RecapEmotionKey, number>>();
     const emotionTimeline: RecapEmotionPoint[] = [];
 
-    for (const e of allEntries) {
-      const key = classifyEmotion(e.emotion);
+    for (const u of voicedUtterances) {
+      const key = u.emotionKey || classifyEmotion(u.emotion || "");
       globalEmotionCounts.set(key, (globalEmotionCounts.get(key) || 0) + 1);
-      let spMap = speakerEmotionMap.get(e.speaker);
+      let spMap = speakerEmotionMap.get(u.speaker);
       if (!spMap) {
         spMap = new Map();
-        speakerEmotionMap.set(e.speaker, spMap);
+        speakerEmotionMap.set(u.speaker, spMap);
       }
       spMap.set(key, (spMap.get(key) || 0) + 1);
 
       emotionTimeline.push({
-        offsetSec: Math.max(0, Math.min(snapshot.durationSec, Number(e.origStartSec.toFixed(1)))),
+        offsetSec: Math.max(0, Math.min(snapshot.durationSec, Number(u.startSec.toFixed(1)))),
         emotionKey: key,
-        emotionLabel: e.emotion || EMOTION_META[key].label,
-        speaker: e.speaker,
-        text: e.text.slice(0, 60),
+        emotionLabel: u.emotion || EMOTION_META[key].label,
+        speaker: u.speaker,
+        text: (u.text || "").slice(0, 60),
       });
     }
 
@@ -1386,27 +2005,29 @@ export async function analyzeRecapSession(
       speakerEmotions[sp] = buildEmotionShares(map);
     }
 
-    // 4. 按全时段活跃窗口动态预算生成整场开黑战报
-    await reportProgress(75, "正在整理今晚回顾与成员点评...");
+    // 4. 按全时段活跃窗口动态预算生成整场宏观阶段战报（开启汇总思考强度显著提升 6 小时大局观）
+    await reportProgress(75, "正在梳理整晚大阶段脉络与成员点评...");
     const balancedTranscript = buildBalancedTranscriptDigest(
       allEntries,
       allCandidates,
       snapshot.durationSec,
-      26000
+      36000
     );
 
     const summaryPrompt = buildSessionSummaryPrompt(
       snapshot,
       batchSummaries,
       balancedTranscript,
-      allCandidates
+      allCandidates,
+      settings.recapCustomGlossary
     );
     const summaryRes = await callChatCompletion({
       baseUrl: settings.recapAiBaseUrl,
       apiKey: settings.recapAiApiKey,
       model: summaryModel,
       messages: [{ role: "user", content: summaryPrompt }],
-      timeoutMs: 180_000,
+      reasoningEffort: settings.recapSummaryReasoningEffort,
+      timeoutMs: 240_000,
       signal,
     });
 
@@ -1429,6 +2050,8 @@ export async function analyzeRecapSession(
       selectedHighlights?: Array<{
         startSec: number;
         endSec: number;
+        startUttId?: string;
+        endUttId?: string;
         title: string;
         reason: string;
         category: RecapHighlightCategory;
@@ -1438,41 +2061,45 @@ export async function analyzeRecapSession(
 
     const reportRaw = parseJsonLoosely<SummaryParsed>(summaryRes.content);
 
-    const wordCloud: RecapWordItem[] =
-      Array.isArray(reportRaw.wordCloud) && reportRaw.wordCloud.length > 0
-        ? reportRaw.wordCloud
-            .filter((w) => w && typeof w.word === "string" && w.word.trim())
-            .map((w) => ({
-              word: w.word.trim(),
-              weight: Math.max(1, Math.min(10, Number(w.weight) || 3)),
-            }))
-            .slice(0, 32)
-        : allKeywords.slice(0, 24).map((k) => ({ word: k.word, weight: k.weight }));
+    // 过滤口水词/脏话，并用真实逐字稿校验命中数（保证点击任意热词 100% 搜出结果）
+    const rawGlobalWords: Array<{ word: string; weight: number; speaker?: string }> = [
+      ...(Array.isArray(reportRaw.wordCloud) ? reportRaw.wordCloud : []),
+      ...allKeywords,
+    ];
+    const wordCloud: RecapWordItem[] = buildVerifiedWordCloud(rawGlobalWords, voicedUtterances, {
+      maxItems: 24,
+      minHits: 1,
+    });
 
     const speakerWords: Record<string, RecapWordItem[]> = {};
-    if (reportRaw.speakerWords && typeof reportRaw.speakerWords === "object") {
-      for (const [sp, list] of Object.entries(reportRaw.speakerWords)) {
-        if (!Array.isArray(list)) continue;
-        speakerWords[sp] = list
-          .filter((w) => w && typeof w.word === "string" && w.word.trim())
-          .map((w) => ({
-            word: w.word.trim(),
-            weight: Math.max(1, Math.min(10, Number(w.weight) || 3)),
-            speaker: sp,
-          }))
-          .slice(0, 16);
+    for (const sp of snapshot.speakers) {
+      const fromSummary =
+        reportRaw.speakerWords && Array.isArray(reportRaw.speakerWords[sp])
+          ? reportRaw.speakerWords[sp]
+          : [];
+      const fromBatches = allKeywords.filter((k) => k.speaker === sp);
+      const verifiedSp = buildVerifiedWordCloud([...fromSummary, ...fromBatches], voicedUtterances, {
+        speaker: sp,
+        maxItems: 14,
+        minHits: 1,
+      });
+      if (verifiedSp.length > 0) {
+        speakerWords[sp] = verifiedSp;
       }
     }
 
-    // 5. 先剪辑新的 AI 高光文件，成功保存后再清理旧自动高光文件（防止剪辑中途失败把旧高光删没）
-    await reportProgress(88, "正在剪辑精选高光片段...");
+    // 5. 按语义对话边界精准剪辑弹性高光（支持 8-12 条覆盖全夜，绝不 40s 一刀切腰斩笑声）
+    await reportProgress(86, "正在按对话边界精准剪辑精选高光...");
     const highlightsDir = getSessionHighlightsDir(snapshot.id);
+    const hlRange = getTargetHighlightRange(snapshot.durationSec);
     const highlightSpecs =
       Array.isArray(reportRaw.selectedHighlights) && reportRaw.selectedHighlights.length > 0
-        ? reportRaw.selectedHighlights.slice(0, 6)
-        : allCandidates.slice(0, 4).map((c) => ({
+        ? reportRaw.selectedHighlights.slice(0, hlRange.max)
+        : allCandidates.slice(0, Math.min(hlRange.max, 6)).map((c) => ({
             startSec: c.origStartSec,
             endSec: c.origEndSec,
+            startUttId: c.startUttId,
+            endUttId: c.endUttId,
             title: c.title,
             reason: c.reason,
             category: c.category,
@@ -1487,9 +2114,9 @@ export async function analyzeRecapSession(
       for (const h of hotspots) {
         highlightSpecs.push({
           startSec: Math.max(0, h.offsetSec - 4),
-          endSec: Math.min(snapshot.durationSec, h.offsetSec + 10),
-          title: `声学高能瞬间 (${formatClockSec(h.offsetSec)})`,
-          reason: `本场音量峰值达到 ${h.peakDb} dB`,
+          endSec: Math.min(snapshot.durationSec, h.offsetSec + 12),
+          title: `高能瞬间 (${formatClockSec(h.offsetSec)})`,
+          reason: `本场气氛最热烈的一段原声`,
           category: h.activeCount >= 2 ? "chaos" : "rage",
           speakers: h.speakers,
         });
@@ -1501,27 +2128,29 @@ export async function analyzeRecapSession(
       for (let i = 0; i < highlightSpecs.length; i++) {
         const spec = highlightSpecs[i];
         const hid = `hl-${i + 1}-${crypto.randomBytes(3).toString("hex")}`;
-        const rawStart = Math.max(0, Math.min(snapshot.durationSec - 1, Number(spec.startSec) || 0));
-        const rawEnd = Math.max(
-          rawStart + 2,
-          Math.min(snapshot.durationSec, Number(spec.endSec) || rawStart + 10)
-        );
+        const snapped = snapHighlightBounds(spec, mergedUtterances, snapshot.durationSec);
         try {
           const clipped = await clipHighlightAudio(
             audioPath,
-            rawStart,
-            rawEnd,
+            snapped.startSec,
+            snapped.endSec,
             snapshot.durationSec,
             highlightsDir,
             hid,
-            { padSec: 2, maxDurationSec: 40, preserveSelection: false }
+            { padSec: 0, maxDurationSec: 60, preserveSelection: true }
           );
+          const cleanSpeakers =
+            snapped.speakers.length > 0
+              ? snapped.speakers
+              : Array.isArray(spec.speakers)
+              ? spec.speakers.map(String).filter((sp) => !isIgnoredRecapSpeaker(sp))
+              : [];
           clippedHighlights.push({
             id: hid,
             title: String(spec.title || `精彩瞬间 #${i + 1}`).trim(),
             reason: String(spec.reason || "").trim(),
             category: normalizeCategory(spec.category),
-            speakers: Array.isArray(spec.speakers) ? spec.speakers.map(String) : [],
+            speakers: cleanSpeakers,
             startSec: clipped.startSec,
             endSec: clipped.endSec,
             durationSec: clipped.durationSec,
@@ -1535,7 +2164,7 @@ export async function analyzeRecapSession(
       }
     }
 
-    // 章节时间严格由程序根据数值起止秒格式化，剥离重复“第X幕：”前缀，并保证有序不倒挂
+    // 阶段时间严格由程序校准，补齐墙钟时间段并自动挂载归属该阶段的高光 ID
     const rawChapters: RecapStoryChapter[] = Array.isArray(reportRaw.chapters)
       ? reportRaw.chapters
           .filter((ch) => ch && typeof ch.title === "string" && ch.title.trim())
@@ -1547,13 +2176,14 @@ export async function analyzeRecapSession(
             );
             const cleanTitle = ch.title
               .trim()
-              .replace(/^第[一二三四五六七八九十0-9]+[幕章回][:：\s·\-]*/u, "")
+              .replace(/^第[一二三四五六七八九十0-9]+[幕章回节段][:：\s·\-]*/u, "")
               .trim();
             return {
               title: cleanTitle || ch.title.trim(),
               startSec: Number(startSec.toFixed(1)),
               endSec: Number(endSec.toFixed(1)),
               timeRange: `${formatClockSec(startSec)} - ${formatClockSec(endSec)}`,
+              wallTimeRange: `${formatClockInTimeZone(snapshot.startedAt + startSec * 1000)} - ${formatClockInTimeZone(snapshot.startedAt + endSec * 1000)}`,
               mood: String(ch.mood || "").trim(),
               summary: String(ch.summary || "").trim(),
               highlightNote:
@@ -1566,21 +2196,75 @@ export async function analyzeRecapSession(
           .slice(0, 8)
       : [];
 
-    // 修正相邻章节重叠并确保每幕有效区间一致
+    // 修正相邻阶段重叠，确保无缝覆盖整场，并自动归属每段高光
     const chapters: RecapStoryChapter[] = rawChapters.map((ch, idx) => {
       const nextStart = rawChapters[idx + 1]?.startSec;
+      const startSec = idx === 0 && ch.startSec <= 60 ? 0 : ch.startSec;
       let endSec = ch.endSec;
-      if (typeof nextStart === "number" && endSec > nextStart && nextStart >= ch.startSec) {
-        endSec = nextStart;
-      } else if (idx === rawChapters.length - 1 && endSec < snapshot.durationSec - 30) {
+      if (typeof nextStart === "number" && nextStart >= startSec) {
+        if (endSec > nextStart || nextStart - endSec <= 180) {
+          endSec = nextStart;
+        }
+      } else if (idx === rawChapters.length - 1 && endSec < snapshot.durationSec - 20) {
         endSec = Number(snapshot.durationSec.toFixed(1));
       }
       return {
         ...ch,
+        startSec,
         endSec,
-        timeRange: `${formatClockSec(ch.startSec)} - ${formatClockSec(endSec)}`,
+        timeRange: `${formatClockSec(startSec)} - ${formatClockSec(endSec)}`,
+        wallTimeRange: `${formatClockInTimeZone(snapshot.startedAt + startSec * 1000)} - ${formatClockInTimeZone(snapshot.startedAt + endSec * 1000)}`,
+        highlightIds: [],
       };
     });
+
+    if (chapters.length > 0 && clippedHighlights.length > 0) {
+      for (const hl of clippedHighlights) {
+        const mid = (hl.startSec + hl.endSec) / 2;
+        let owner = chapters.find((ch) => mid >= ch.startSec && mid <= ch.endSec);
+        if (!owner) {
+          owner = chapters.reduce((best, ch) => {
+            const dBest = Math.min(Math.abs(mid - best.startSec), Math.abs(mid - best.endSec));
+            const dCur = Math.min(Math.abs(mid - ch.startSec), Math.abs(mid - ch.endSec));
+            return dCur < dBest ? ch : best;
+          }, chapters[0]);
+        }
+        owner.highlightIds = [...(owner.highlightIds || []), hl.id];
+      }
+    }
+
+    const cleanedPersonas: RecapPersona[] = Array.isArray(reportRaw.personas)
+      ? reportRaw.personas
+          .filter((p) => p && typeof p.speaker === "string" && !isIgnoredRecapSpeaker(p.speaker))
+          .map((p) => {
+            const sp = p.speaker.trim();
+            const bestQuote = String(p.bestQuote || "").trim();
+            const rawCatch = Array.isArray(p.catchphrases) ? p.catchphrases.map(String) : [];
+            const verifiedCatch = rawCatch
+              .map((c) => c.trim())
+              .filter(
+                (c) =>
+                  c.length >= 2 &&
+                  !isStopwordOrProfanity(c) &&
+                  (voicedUtterances.length === 0 || countTranscriptMatches(c, voicedUtterances, sp) >= 1)
+              )
+              .slice(0, 4);
+            const finalCatch =
+              verifiedCatch.length > 0
+                ? verifiedCatch
+                : (speakerWords[sp] || []).slice(0, 3).map((w) => w.word);
+            return {
+              speaker: sp,
+              title: String(p.title || "神秘队友").trim(),
+              badge: String(p.badge || "🎮").trim(),
+              mood: String(p.mood || "稳定").trim(),
+              catchphrases: finalCatch,
+              bestQuote,
+              bestQuoteSec: bestQuote ? findBestQuoteSec(sp, bestQuote, voicedUtterances) : undefined,
+              roast: String(p.roast || "").trim(),
+            };
+          })
+      : [];
 
     const aiReport: RecapAiReport = {
       headline: String(reportRaw.headline || `${snapshot.dayKey} 开黑战报`).trim(),
@@ -1589,7 +2273,7 @@ export async function analyzeRecapSession(
       summary: String(reportRaw.summary || "").trim(),
       chapters: chapters.length > 0 ? chapters : undefined,
       mvp:
-        reportRaw.mvp && reportRaw.mvp.speaker
+        reportRaw.mvp && reportRaw.mvp.speaker && !isIgnoredRecapSpeaker(reportRaw.mvp.speaker)
           ? {
               speaker: String(reportRaw.mvp.speaker),
               title: String(reportRaw.mvp.title || "全场焦点"),
@@ -1610,26 +2294,14 @@ export async function analyzeRecapSession(
                 title: ev.title.trim(),
                 description: String(ev.description || "").trim(),
                 mood: String(ev.mood || "").trim(),
-                speakers: Array.isArray(ev.speakers) ? ev.speakers.map(String) : [],
+                speakers: Array.isArray(ev.speakers)
+                  ? ev.speakers.map(String).filter((sp) => !isIgnoredRecapSpeaker(sp))
+                  : [],
               };
             })
             .sort((a, b) => a.offsetSec - b.offsetSec)
         : [],
-      personas: Array.isArray(reportRaw.personas)
-        ? reportRaw.personas
-            .filter((p) => p && typeof p.speaker === "string")
-            .map((p) => ({
-              speaker: p.speaker.trim(),
-              title: String(p.title || "神秘队友").trim(),
-              badge: String(p.badge || "🎮").trim(),
-              mood: String(p.mood || "稳定").trim(),
-              catchphrases: Array.isArray(p.catchphrases)
-                ? p.catchphrases.map(String).slice(0, 4)
-                : [],
-              bestQuote: String(p.bestQuote || "").trim(),
-              roast: String(p.roast || "").trim(),
-            }))
-        : [],
+      personas: cleanedPersonas,
       wordCloud,
       speakerWords,
       emotionBreakdown,
@@ -1649,35 +2321,18 @@ export async function analyzeRecapSession(
       generatedAt: Date.now(),
     };
 
-    // 6. 串行合并进最新 meta.json（保留分析期间用户手动剪辑的高光、星标、重命名！）
+    // 6. 串行合并进最新 meta.json（同步写入净化后的成员统计与零丢句逐字稿，同时保留分析期间用户手动剪辑的高光、星标、重命名！）
     let obsoleteAutoFiles: string[] = [];
     const updated = await mutateRecapSession(sessionId, (cur) => {
-      // 最大时间重叠度匹配逐字稿，彻底杜绝连续报点串句
-      const usedEntryIndices = new Set<number>();
-      for (const u of cur.utterances) {
-        let bestIdx = -1;
-        let bestScore = -Infinity;
-        for (let idx = 0; idx < allEntries.length; idx++) {
-          if (usedEntryIndices.has(idx)) continue;
-          const e = allEntries[idx];
-          if (e.speaker !== u.speaker && cur.speakerCount > 1) continue;
-          const overlap = Math.min(u.endSec, e.origEndSec) - Math.max(u.startSec, e.origStartSec);
-          const startDist = Math.abs(u.startSec - e.origStartSec);
-          if (overlap <= -1.2 && startDist > 1.2) continue;
-          const score = overlap * 10 - startDist;
-          if (score > bestScore) {
-            bestScore = score;
-            bestIdx = idx;
-          }
-        }
-        if (bestIdx >= 0) {
-          usedEntryIndices.add(bestIdx);
-          const matched = allEntries[bestIdx];
-          u.text = matched.text;
-          u.emotion = matched.emotion;
-          u.emotionKey = classifyEmotion(matched.emotion);
-        }
+      if (sanitized.removedBotSpeakers.length > 0) {
+        cur.speakerStats = sanitized.speakerStats;
+        cur.speakers = sanitized.speakers;
+        cur.speakerCount = sanitized.speakers.length;
+        cur.interactions = sanitized.interactions;
+        cur.timeline = sanitized.timeline;
       }
+      cur.utterances = mergedUtterances;
+      cur.utteranceCount = mergedUtterances.length;
 
       const latestCustom = cur.highlights.filter((h) => h.custom);
       if (clippedHighlights.length > 0) {
@@ -1688,7 +2343,6 @@ export async function analyzeRecapSession(
           (a, b) => a.startSec - b.startSec
         );
       } else {
-        // 若本次未生成新自动高光（如完整录音已过期），保留原有高光
         cur.highlights = [...cur.highlights];
       }
       cur.highlightCount = cur.highlights.length;

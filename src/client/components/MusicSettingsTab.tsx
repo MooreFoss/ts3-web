@@ -34,6 +34,10 @@ export default function MusicSettingsTab() {
   const [recapAiApiKey, setRecapAiApiKey] = useState("");
   const [recapAiAudioModel, setRecapAiAudioModel] = useState("gpt-6.3-astra");
   const [recapAiSummaryModel, setRecapAiSummaryModel] = useState("gpt-6.3-astra");
+  const [recapSummaryReasoningEffort, setRecapSummaryReasoningEffort] = useState<
+    "" | "low" | "medium" | "high"
+  >("high");
+  const [recapCustomGlossary, setRecapCustomGlossary] = useState("");
   const [recapBotNickname, setRecapBotNickname] = useState("🎙 AI记录员");
   const [recapRetentionDays, setRecapRetentionDays] = useState(30);
   const [testingAi, setTestingAi] = useState(false);
@@ -59,11 +63,8 @@ export default function MusicSettingsTab() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [s, qq, ncm] = await Promise.all([
-        api.fetchMusicSettings(),
-        api.fetchQqLoginStatus(),
-        api.fetchNcmLoginStatus(),
-      ]);
+      // 主设置立即返回并渲染表单，避免因网易云/QQ 外部登录接口离线阻塞整页 5 秒
+      const s = await api.fetchMusicSettings();
       setSettings(s);
       setNcmApiUrl(s.ncmApiUrl);
       setQqMusicApiUrl(s.qqMusicApiUrl);
@@ -77,15 +78,19 @@ export default function MusicSettingsTab() {
       setRecapAiBaseUrl(s.recapAiBaseUrl || "");
       setRecapAiAudioModel(s.recapAiAudioModel || "gpt-6.3-astra");
       setRecapAiSummaryModel(s.recapAiSummaryModel || "gpt-6.3-astra");
+      setRecapSummaryReasoningEffort(s.recapSummaryReasoningEffort ?? "high");
+      setRecapCustomGlossary(s.recapCustomGlossary || "");
       setRecapBotNickname(s.recapBotNickname || "🎙 AI记录员");
       setRecapRetentionDays(s.recapRetentionDays ?? 30);
-      setQqStatus(qq);
-      setNcmStatus(ncm);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载设置失败");
     } finally {
       setLoading(false);
     }
+
+    // 外部登录状态异步并行刷新，不阻塞主表单操作
+    api.fetchQqLoginStatus().then(setQqStatus).catch(() => {});
+    api.fetchNcmLoginStatus().then(setNcmStatus).catch(() => {});
   };
 
   useEffect(() => {
@@ -113,6 +118,8 @@ export default function MusicSettingsTab() {
         recapAiBaseUrl: recapAiBaseUrl.trim(),
         recapAiAudioModel: recapAiAudioModel.trim() || "gpt-6.3-astra",
         recapAiSummaryModel: recapAiSummaryModel.trim(),
+        recapSummaryReasoningEffort,
+        recapCustomGlossary: recapCustomGlossary.trim(),
         recapBotNickname: recapBotNickname.trim() || "🎙 AI记录员",
         recapRetentionDays: Number(recapRetentionDays) || 30,
       };
@@ -597,6 +604,43 @@ export default function MusicSettingsTab() {
               />
             </Field>
           </div>
+
+          <Field label="整晚战报汇总思考强度（高强度更擅长长局大局观，不支持的中转站会自动降级）">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {(
+                [
+                  { value: "high", label: "高思考（推荐）" },
+                  { value: "medium", label: "适中" },
+                  { value: "low", label: "快速" },
+                  { value: "", label: "服务端默认" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.value || "default"}
+                  type="button"
+                  onClick={() => setRecapSummaryReasoningEffort(opt.value)}
+                  className={`px-3 py-1.5 rounded-xl text-xs border transition-colors ${
+                    recapSummaryReasoningEffort === opt.value
+                      ? "bg-sky-500/25 border-sky-400/50 text-sky-100 font-medium"
+                      : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </Field>
+
+          <Field label="开黑词典 / 成员外号与常见游戏黑话（显著降低谐音误识与游戏术语听错，仅存本机）">
+            <textarea
+              rows={4}
+              maxLength={4000}
+              value={recapCustomGlossary}
+              onChange={(e) => setRecapCustomGlossary(e.target.value)}
+              placeholder={"每行一条，例如：\n某队友TS3昵称 = 外号1, 外号2, 常见谐音\n常见游戏词：海克斯, 锻体, 斗魂竞技场, 金铲铲"}
+              className="input-dark resize-y leading-relaxed"
+            />
+          </Field>
         </div>
 
         <div className="flex justify-end pt-2">

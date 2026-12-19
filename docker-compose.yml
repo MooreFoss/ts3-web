@@ -11,6 +11,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: "Asia/Shanghai"
       PORT: "3100"
       INTERNAL_BASE_URL: "http://ts3-web:3100"
       AUDIOBOT_BASE_URL: "http://ts3audiobot:58913"

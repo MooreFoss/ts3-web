@@ -504,19 +504,19 @@ export default function RecapTimelineChart({
         </svg>
 
         {hoverPoint && (
-          <div className="absolute top-2 right-2 px-2.5 py-1.5 rounded-lg bg-slate-900/92 border border-white/15 text-[11px] text-slate-200 pointer-events-none shadow-lg max-w-[290px]">
+          <div className="absolute top-2 right-2 px-2.5 py-1.5 rounded-lg bg-slate-900/92 border border-white/15 text-[11px] text-slate-200 pointer-events-none shadow-lg max-w-[310px]">
             <div className="flex items-center gap-2 font-medium">
               <span className="text-sky-300 font-mono">{fmtClock(hoverPoint.offsetSec)}</span>
-              <span>峰值 {hoverPoint.peakDb} dB</span>
-              {hoverPoint.isHotspot && <span className="text-rose-300">🔥 高能</span>}
+              {hoverPoint.isHotspot && <span className="text-rose-300">🔥 高能瞬间</span>}
             </div>
-            {hoverPoint.speakers.length > 0 && (
-              <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                发言: {hoverPoint.speakers.join("、")}
-              </div>
-            )}
+            {hoverPoint.speakers.length > 0 &&
+              (!hoverEmotion || hoverPoint.speakers.length > 1) && (
+                <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                  在麦: {hoverPoint.speakers.join("、")}
+                </div>
+              )}
             {hoverEmotion && (
-              <div className="text-[10px] text-amber-200/90 truncate mt-0.5">
+              <div className="text-[10px] text-amber-200/95 truncate mt-0.5">
                 [{hoverEmotion.emotionLabel}] {hoverEmotion.speaker}: {hoverEmotion.text}
               </div>
             )}

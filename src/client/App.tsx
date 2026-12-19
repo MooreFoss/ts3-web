@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from "react";
-import { AudioLines, ListMusic, MessageSquare, Settings, Sparkles } from "lucide-react";
+import { AudioLines, ListMusic, MessageSquare, PanelLeftClose, PanelLeftOpen, Settings, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import type { ClientInfo } from "@shared/types";
 import * as api from "@/lib/api";
@@ -33,6 +33,7 @@ export default function App() {
   const recap = useRecap(auth.authenticated);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("queue");
+  const [recapShowSidebar, setRecapShowSidebar] = useState(false);
   const [selectedClient, setSelectedClient] = useState<ClientInfo | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
@@ -208,6 +209,7 @@ export default function App() {
   if (!auth.authenticated) {
     return (
       <LoginGate
+        authEnabled={auth.authEnabled}
         mustChangePassword={auth.mustChangePassword}
         pendingUser={auth.user}
         onLogin={auth.signIn}
@@ -279,73 +281,85 @@ export default function App() {
         />
       )}
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-5">
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
-          {/* 左侧：网页语音通话条 + 在线用户列表 */}
-          <div className="lg:col-span-1 space-y-4">
-            {auth.user && (
-              <VoiceChatBar
-                user={auth.user}
-                voiceState={voice.state}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-4">
+        <div
+          className={`grid grid-cols-1 gap-5 items-start ${
+            activeTab === "recap" && !recapShowSidebar ? "lg:grid-cols-1" : "lg:grid-cols-3"
+          }`}
+        >
+          {/* 左侧：网页语音通话条 + 在线用户列表（切到开黑日报时默认收起释放宽屏阅读空间，可一键随时展开） */}
+          {(activeTab !== "recap" || recapShowSidebar) && (
+            <div className="lg:col-span-1 space-y-4">
+              {auth.user && (
+                <VoiceChatBar
+                  user={auth.user}
+                  voiceState={voice.state}
+                  channels={ts3.channels}
+                  getChannelName={ts3.getChannelName}
+                  inputDevices={voice.inputDevices}
+                  outputDevices={voice.outputDevices}
+                  inputDeviceId={voice.inputDeviceId}
+                  outputDeviceId={voice.outputDeviceId}
+                  activationMode={voice.activationMode}
+                  voxThreshold={voice.voxThreshold}
+                  browserProcessing={voice.browserProcessing}
+                  pttActive={voice.pttActive}
+                  inputLevel={voice.inputLevel}
+                  selfTransmitting={voice.selfTransmitting}
+                  onJoin={(channelId) => voice.join({ channelId, audioMode: "voice" })}
+                  onLeave={voice.leave}
+                  onMoveChannel={voice.moveChannel}
+                  onToggleInputMute={voice.toggleInputMute}
+                  onToggleOutputMute={voice.toggleOutputMute}
+                  onSetAudioMode={voice.setAudioMode}
+                  onSetInputDevice={voice.setInputDevice}
+                  onSetOutputDevice={voice.setOutputDevice}
+                  onSetActivationMode={voice.setActivationMode}
+                  onSetVoxThreshold={voice.setVoxThreshold}
+                  onSetBrowserProcessing={voice.setBrowserProcessing}
+                  onSetPttActive={voice.setPttActive}
+                  onRefreshDevices={() => voice.refreshDevices(true)}
+                />
+              )}
+
+              <UserList
+                clients={ts3.clients}
+                loading={ts3.loading}
+                error={ts3.error}
+                pokeMessage={pokeMessage}
+                botChannelId={music.state.botChannelId}
+                voiceConnected={voice.state.connected}
+                selfClid={voice.state.clid}
+                selfChannelId={voice.state.channelId}
+                speakingClids={voice.speakingClids}
+                speakerVolumes={voice.speakerVolumes}
+                getChannelName={ts3.getChannelName}
+                onViewDetail={viewDetail}
+                onPoke={handlePoke}
+                onSummonBot={handleSummonBot}
+                onJoinChannel={handleJoinOrMoveChannel}
+                onSpeakerVolumeChange={voice.setSpeakerVolume}
+                onPokeMessageChange={setPokeMessage}
+                onRefresh={ts3.refreshClients}
+              />
+            </div>
+          )}
+
+          {/* 右侧：主工作区（开黑日报模式下隐藏顶部音乐播控条，把首屏完全还给战报与原声体验） */}
+          <div
+            className={`flex flex-col gap-4 ${
+              activeTab === "recap" && !recapShowSidebar ? "lg:col-span-1" : "lg:col-span-2"
+            }`}
+          >
+            {activeTab !== "recap" && (
+              <MusicPlayerBar
+                state={music.state}
+                displayPos={music.displayPos}
                 channels={ts3.channels}
                 getChannelName={ts3.getChannelName}
-                inputDevices={voice.inputDevices}
-                outputDevices={voice.outputDevices}
-                inputDeviceId={voice.inputDeviceId}
-                outputDeviceId={voice.outputDeviceId}
-                activationMode={voice.activationMode}
-                voxThreshold={voice.voxThreshold}
-                browserProcessing={voice.browserProcessing}
-                pttActive={voice.pttActive}
-                inputLevel={voice.inputLevel}
-                selfTransmitting={voice.selfTransmitting}
-                onJoin={(channelId) => voice.join({ channelId, audioMode: "voice" })}
-                onLeave={voice.leave}
-                onMoveChannel={voice.moveChannel}
-                onToggleInputMute={voice.toggleInputMute}
-                onToggleOutputMute={voice.toggleOutputMute}
-                onSetAudioMode={voice.setAudioMode}
-                onSetInputDevice={voice.setInputDevice}
-                onSetOutputDevice={voice.setOutputDevice}
-                onSetActivationMode={voice.setActivationMode}
-                onSetVoxThreshold={voice.setVoxThreshold}
-                onSetBrowserProcessing={voice.setBrowserProcessing}
-                onSetPttActive={voice.setPttActive}
-                onRefreshDevices={() => voice.refreshDevices(true)}
+                onControl={music.runControl}
               />
             )}
-
-            <UserList
-              clients={ts3.clients}
-              loading={ts3.loading}
-              error={ts3.error}
-              pokeMessage={pokeMessage}
-              botChannelId={music.state.botChannelId}
-              voiceConnected={voice.state.connected}
-              selfClid={voice.state.clid}
-              selfChannelId={voice.state.channelId}
-              speakingClids={voice.speakingClids}
-              speakerVolumes={voice.speakerVolumes}
-              getChannelName={ts3.getChannelName}
-              onViewDetail={viewDetail}
-              onPoke={handlePoke}
-              onSummonBot={handleSummonBot}
-              onJoinChannel={handleJoinOrMoveChannel}
-              onSpeakerVolumeChange={voice.setSpeakerVolume}
-              onPokeMessageChange={setPokeMessage}
-              onRefresh={ts3.refreshClients}
-            />
-          </div>
-
-          {/* 右侧：常驻音乐播控 + 详情 + 4 Tab 主工作区 */}
-          <div className="lg:col-span-2 flex flex-col gap-5">
-            <MusicPlayerBar
-              state={music.state}
-              displayPos={music.displayPos}
-              channels={ts3.channels}
-              getChannelName={ts3.getChannelName}
-              onControl={music.runControl}
-            />
 
             {showDetail && (
               <UserDetail
@@ -364,35 +378,57 @@ export default function App() {
 
             <div className="bg-white/5 backdrop-blur-sm rounded-2xl border border-white/10 relative z-10">
               {/* 顶部 Tab 切换栏 */}
-              <div className="flex items-center gap-1 p-2 border-b border-white/10 overflow-x-auto scrollbar-thin bg-black/15 rounded-t-2xl">
-                {tabs.map((tab) => {
-                  const active = activeTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`px-3 py-2 rounded-xl text-xs font-medium transition-all flex items-center gap-1.5 shrink-0 ${
-                        active
-                          ? "bg-white/12 text-white border border-white/15 shadow-sm"
-                          : "text-slate-400 hover:text-white hover:bg-white/5 border border-transparent"
-                      }`}
-                    >
-                      {tab.icon}
-                      {tab.label}
-                      {tab.badge !== undefined && (
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded-full ${
-                            tab.badge === "LIVE" || tab.badge === "REC"
-                              ? "bg-rose-500/30 text-rose-200 animate-pulse"
-                              : "bg-white/10 text-slate-300"
-                          }`}
-                        >
-                          {tab.badge}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+              <div className="flex items-center justify-between gap-2 p-2 border-b border-white/10 bg-black/15 rounded-t-2xl">
+                <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
+                  {tabs.map((tab) => {
+                    const active = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`px-3 py-2 rounded-xl text-xs font-medium transition-all flex items-center gap-1.5 shrink-0 ${
+                          active
+                            ? "bg-white/12 text-white border border-white/15 shadow-sm"
+                            : "text-slate-400 hover:text-white hover:bg-white/5 border border-transparent"
+                        }`}
+                      >
+                        {tab.icon}
+                        {tab.label}
+                        {tab.badge !== undefined && (
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                              tab.badge === "LIVE" || tab.badge === "REC"
+                                ? "bg-rose-500/30 text-rose-200 animate-pulse"
+                                : "bg-white/10 text-slate-300"
+                            }`}
+                          >
+                            {tab.badge}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeTab === "recap" && (
+                  <button
+                    type="button"
+                    onClick={() => setRecapShowSidebar((v) => !v)}
+                    className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white shrink-0 transition-colors"
+                    title={recapShowSidebar ? "收起左侧 TS3 频道栏进入宽屏阅读模式" : "展开左侧 TS3 在线成员与语音频道栏"}
+                  >
+                    {recapShowSidebar ? (
+                      <>
+                        <PanelLeftClose className="w-3.5 h-3.5" />
+                        宽屏阅读
+                      </>
+                    ) : (
+                      <>
+                        <PanelLeftOpen className="w-3.5 h-3.5" />
+                        频道侧栏 ({ts3.clients.length})
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
 
               {/* Tab 内容区 */}

@@ -52,6 +52,19 @@ export function useRecap(enabled: boolean) {
   selectedIdRef.current = selectedId;
   /** 递增请求序号：彻底杜绝快速切换场次时慢请求后返回覆盖当前详情的竞态错位 */
   const detailReqSeqRef = useRef(0);
+  /** 录制秒表相对锚点（以服务端返回的 elapsedSec 为基准按本地相对差值递增，彻底免疫客户端与服务器时钟偏差导致的秒表回跳！） */
+  const statusClockAnchorRef = useRef<{ baseElapsed: number; syncedAtMs: number }>({
+    baseElapsed: 0,
+    syncedAtMs: Date.now(),
+  });
+
+  const syncStatusFromServer = useCallback((next: RecapLiveStatus) => {
+    statusClockAnchorRef.current = {
+      baseElapsed: Math.max(0, Number(next.elapsedSec) || 0),
+      syncedAtMs: Date.now(),
+    };
+    setStatus(next);
+  }, []);
 
   const setSelectedId = useCallback((id: string | null) => {
     setSelectedIdState(id);
@@ -70,7 +83,7 @@ export function useRecap(enabled: boolean) {
         api.fetchRecapStatus(),
         api.fetchRecapSessions(),
       ]);
-      setStatus(st);
+      syncStatusFromServer(st);
       setSessions(list.sessions);
       setDailyReports(list.dailyReports);
 
@@ -85,7 +98,7 @@ export function useRecap(enabled: boolean) {
     } finally {
       setLoadingList(false);
     }
-  }, [setSelectedId]);
+  }, [setSelectedId, syncStatusFromServer]);
 
   const loadDetail = useCallback(async (id: string) => {
     const seq = ++detailReqSeqRef.current;
@@ -152,22 +165,28 @@ export function useRecap(enabled: boolean) {
     return () => window.clearInterval(timer);
   }, [enabled, hasAnalyzingSession, refreshList, loadDetail]);
 
-  // 录制中前端本地每秒递增计时
+  // 录制中前端本地每秒相对递增计时（完全不依赖客户端与服务端时钟对齐）
   useEffect(() => {
-    if (!status.recording || !status.startedAt) return;
+    if (!status.recording) return;
     const timer = window.setInterval(() => {
+      const anchor = statusClockAnchorRef.current;
+      const deltaSec = Math.max(0, Math.floor((Date.now() - anchor.syncedAtMs) / 1000));
+      const nextElapsed = anchor.baseElapsed + deltaSec;
       setStatus((prev) =>
-        prev.recording && prev.startedAt
-          ? { ...prev, elapsedSec: Math.max(0, Math.floor((Date.now() - prev.startedAt) / 1000)) }
+        prev.recording && prev.elapsedSec !== nextElapsed
+          ? { ...prev, elapsedSec: nextElapsed }
           : prev
       );
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [status.recording, status.startedAt]);
+  }, [status.recording]);
 
-  const applyLiveStatus = useCallback((next: RecapLiveStatus) => {
-    setStatus(next);
-  }, []);
+  const applyLiveStatus = useCallback(
+    (next: RecapLiveStatus) => {
+      syncStatusFromServer(next);
+    },
+    [syncStatusFromServer]
+  );
 
   const handleRecapUpdated = useCallback(
     (payload: {
@@ -222,22 +241,25 @@ export function useRecap(enabled: boolean) {
     [refreshList, loadDetail, setSelectedId]
   );
 
-  const startRecording = useCallback(async (channelId?: string, liveAi?: boolean) => {
-    try {
-      const next = await api.startRecapRecording({ channelId, liveAi });
-      setStatus(next);
-      toast.success(
-        `已开启录制：${next.channelName || "当前频道"}${next.liveAiEnabled ? "（已启用随录随处理）" : ""}`
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "开启录制失败");
-    }
-  }, []);
+  const startRecording = useCallback(
+    async (channelId?: string, liveAi?: boolean) => {
+      try {
+        const next = await api.startRecapRecording({ channelId, liveAi });
+        syncStatusFromServer(next);
+        toast.success(
+          `已开启录制：${next.channelName || "当前频道"}${next.liveAiEnabled ? "（已启用随录随处理）" : ""}`
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "开启录制失败");
+      }
+    },
+    [syncStatusFromServer]
+  );
 
   const stopRecording = useCallback(async (): Promise<RecapSessionDetail | null> => {
     try {
       const res = await api.stopRecapRecording();
-      setStatus(res.status);
+      syncStatusFromServer(res.status);
       detailReqSeqRef.current += 1;
       setSelectedId(res.session.id);
       setDetail(res.session);
@@ -252,21 +274,24 @@ export function useRecap(enabled: boolean) {
       toast.error(err instanceof Error ? err.message : "停止录制失败");
       return null;
     }
-  }, [refreshList, setSelectedId]);
+  }, [refreshList, setSelectedId, syncStatusFromServer]);
 
-  const toggleLiveAiPause = useCallback(async (paused: boolean) => {
-    try {
-      const next = await api.toggleRecapLiveAiPauseApi(paused);
-      setStatus(next);
-      toast.info(
-        paused
-          ? "已暂停派发新的随录听音批次（继续录音，已完成缓存保留）"
-          : "已恢复随录随处理后台听音"
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "切换随录分析状态失败");
-    }
-  }, []);
+  const toggleLiveAiPause = useCallback(
+    async (paused: boolean) => {
+      try {
+        const next = await api.toggleRecapLiveAiPauseApi(paused);
+        syncStatusFromServer(next);
+        toast.info(
+          paused
+            ? "已暂停派发新的随录听音批次（继续录音，已完成缓存保留）"
+            : "已恢复随录随处理后台听音"
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "切换随录分析状态失败");
+      }
+    },
+    [syncStatusFromServer]
+  );
 
   const cancelAnalyze = useCallback(async (id: string) => {
     try {

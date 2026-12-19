@@ -26,6 +26,7 @@ import {
   listDailyReports,
   listRecapSessions,
   mutateRecapSession,
+  resolveFastSessionAudio,
 } from "../recap/storage.js";
 
 const startSchema = z.object({
@@ -74,12 +75,39 @@ async function serveAudioFile(
     baseHeaders["Content-Disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`;
   }
 
-  if (rangeHeader) {
-    const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-    if (match) {
-      const start = match[1] ? Number(match[1]) : 0;
-      const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
-      if (start <= end && start < fileSize) {
+  if (rangeHeader && fileSize > 0 && !rangeHeader.includes(",")) {
+    const match = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/);
+    if (match && (match[1] !== "" || match[2] !== "")) {
+      let start = 0;
+      let end = fileSize - 1;
+      let valid = true;
+      if (match[1] === "" && match[2] !== "") {
+        // RFC 7233 后缀范围 bytes=-N：返回文件末尾 N 字节
+        const suffixLen = Number(match[2]);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          valid = false;
+        } else {
+          start = Math.max(0, fileSize - suffixLen);
+          end = fileSize - 1;
+        }
+      } else {
+        start = Number(match[1]);
+        end = match[2] !== "" ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || start > end) {
+          valid = false;
+        }
+      }
+      if (valid) {
+        if (c.req.method === "HEAD") {
+          return new Response(null, {
+            status: 206,
+            headers: {
+              ...baseHeaders,
+              "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+              "Content-Length": String(end - start + 1),
+            },
+          });
+        }
         const nodeStream = fs.createReadStream(filePath, { start, end });
         const webStream = Readable.toWeb(nodeStream) as ReadableStream;
         return new Response(webStream, {
@@ -91,7 +119,21 @@ async function serveAudioFile(
           },
         });
       }
+      return new Response(null, {
+        status: 416,
+        headers: { "Content-Range": `bytes */${fileSize}` },
+      });
     }
+  }
+
+  if (c.req.method === "HEAD") {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "Content-Length": String(fileSize),
+      },
+    });
   }
 
   const nodeStream = fs.createReadStream(filePath);
@@ -234,8 +276,8 @@ recapRoutes.post(
       return c.json({ error: "开始时间超出了录音总时长" }, 400);
     }
     const clampedEnd = Math.min(session.durationSec, body.endSec);
-    if (clampedEnd - body.startSec > 45) {
-      return c.json({ error: "单段自定义高光选区最长支持 45 秒" }, 400);
+    if (clampedEnd - body.startSec > 60) {
+      return c.json({ error: "单段自定义高光选区最长支持 60 秒" }, 400);
     }
 
     try {
@@ -248,7 +290,7 @@ recapRoutes.post(
         session.durationSec,
         highlightsDir,
         hid,
-        { padSec: body.padSec, maxDurationSec: 50, preserveSelection: true }
+        { padSec: body.padSec, maxDurationSec: 65, preserveSelection: true }
       );
 
       const inferredSpeakers =
@@ -346,16 +388,13 @@ recapRoutes.delete("/sessions/:id", async (c) => {
   return c.json({ success: true });
 });
 
-/** 完整录音流式播放 / 下载 */
+/** 完整录音流式播放 / 下载（走轻量索引缓存，避免每次 Range 拖拽解析大体积 meta.json） */
 recapRoutes.get("/sessions/:id/audio", async (c) => {
-  const session = await getRecapSession(c.req.param("id"));
-  if (!session || !session.audioFile) {
+  const fast = await resolveFastSessionAudio(c.req.param("id"));
+  if (!fast) {
     return c.json({ error: "找不到完整录音" }, 404);
   }
-  const filePath = getSessionAudioPath(session);
-  const ext = path.extname(session.audioFile) || ".mp3";
-  const downloadName = `${session.dayKey}_${session.title.replace(/[\\/:*?"<>|]/g, "_")}${ext}`;
-  return serveAudioFile(c, filePath, session.audioMimeType, downloadName);
+  return serveAudioFile(c, fast.filePath, fast.mimeType, fast.downloadName);
 });
 
 /** 高光音频片段流式播放 / 下载 */

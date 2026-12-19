@@ -55,6 +55,11 @@ import {
   writeJsonAtomic,
   type LiveRecordingCheckpoint,
 } from "./storage.js";
+import {
+  formatClockInTimeZone,
+  isIgnoredRecapSpeaker,
+  isLikelyValidOpusFrame,
+} from "./utils.js";
 
 /** 20ms @ 16kHz = 320 samples */
 const TICK_MS = 20;
@@ -127,6 +132,8 @@ interface ActiveRecording {
   sampleQueues: Map<number, number[]>;
   /** 每个 clientID 对应的可读昵称与 UID 缓存 */
   clientMeta: Map<number, { nickname: string; uid?: string }>;
+  /** 已知音乐 Bot / 旁听记录员 UID 集合（即使切歌动态改名也能 100% 过滤） */
+  ignoredUids: Set<string>;
   /** 按昵称聚合的声学统计 */
   speakers: Map<string, SpeakerAccumulator>;
   /** 每个说话人当前未封口的说话段 */
@@ -158,6 +165,7 @@ interface ActiveRecording {
   liveAiBaseUrl: string;
   liveAiApiKey: string;
   liveAiModel: string;
+  liveAiCustomGlossary: string;
   liveBatchTargetSec: number;
   /** 已随录提交的不可变批次计划（停录后只规划未提交尾部，彻底杜绝错批） */
   liveCommittedPlans: CompactAudioBatchPlan[];
@@ -336,19 +344,28 @@ class RecapRecorderManager {
     ts3Manager.broadcast("recap_status", status);
   }
 
-  /** 判断某个客户端是否为需要忽略的音乐 Bot 或自己 */
-  private isIgnoredBot(nickname: string, clid: number, selfClid: number): boolean {
+  /** 判断某个客户端是否为需要忽略的音乐 Bot 或自己（仅凭确切 Bot 身份记入 ignoredUids，绝不因普通用户带 Emoji 误杀） */
+  private isIgnoredBot(
+    nickname: string,
+    clid: number,
+    selfClid: number,
+    uid?: string,
+    ignoredUids?: Set<string>
+  ): boolean {
     if (clid === selfClid) return true;
-    const lower = nickname.trim().toLowerCase();
-    if (!lower) return false;
-    const musicNick = (musicManager.getState().botNickname || "").trim().toLowerCase();
-    const defaultMusicNick = (baseConfig.audioBot.defaultNickname || "").trim().toLowerCase();
-    if (musicNick && lower === musicNick) return true;
-    if (defaultMusicNick && lower === defaultMusicNick) return true;
-    if (lower.includes("ts3audiobot") || lower.includes("音乐电台") || lower.includes("音乐bot")) {
-      return true;
+    const ignored = isIgnoredRecapSpeaker(nickname, {
+      uid,
+      ignoredUids,
+      musicBotNickname: musicManager.getState().botNickname,
+      knownMusicBotNicknames: musicManager.getKnownBotNicknames(),
+      defaultMusicNickname: baseConfig.audioBot.defaultNickname,
+      recapBotNickname: this.active?.botNickname,
+      allowLegacyMusicPrefix: false,
+    });
+    if (ignored && uid && ignoredUids) {
+      ignoredUids.add(uid);
     }
-    return false;
+    return ignored;
   }
 
   /** 手动开启一场旁听录制 */
@@ -444,6 +461,7 @@ class RecapRecorderManager {
         decoders: new Map(),
         sampleQueues: new Map(),
         clientMeta: new Map(),
+        ignoredUids: new Set(),
         speakers: new Map(),
         activeUtterances: new Map(),
         utterances: [],
@@ -467,6 +485,7 @@ class RecapRecorderManager {
         liveAiBaseUrl: settings.recapAiBaseUrl || "",
         liveAiApiKey: settings.recapAiApiKey || "",
         liveAiModel: settings.recapAiAudioModel || "gpt-6.3-astra",
+        liveAiCustomGlossary: settings.recapCustomGlossary || "",
         liveBatchTargetSec,
         liveCommittedPlans: [],
         liveCompletedBatches: new Map(),
@@ -486,6 +505,19 @@ class RecapRecorderManager {
         console.error(`[Recap] PCM 写入失败 (${sessionId}):`, streamErr);
         this.broadcastStatus().catch(() => {});
       });
+
+      // 预扫描频道成员，提前登记音乐 Bot 的 UID（防止其切歌改名后绕过昵称过滤）
+      try {
+        const existingMembers = client.view.clientsIn(asChannelID(BigInt(actualChannelId)));
+        for (const m of existingMembers) {
+          const mUid = m.uid ? String(m.uid) : undefined;
+          if (this.isIgnoredBot(m.nickname, m.id, client.clientID, mUid, rec.ignoredUids)) {
+            if (mUid) rec.ignoredUids.add(mUid);
+          }
+        }
+      } catch {
+        // ignore
+      }
 
       this.active = rec;
       this.bindRecorderEvents(rec);
@@ -538,10 +570,12 @@ class RecapRecorderManager {
         rec.clientMeta.set(v.clientID, meta);
       }
 
-      if (this.isIgnoredBot(meta.nickname, v.clientID, client.clientID)) return;
+      if (this.isIgnoredBot(meta.nickname, v.clientID, client.clientID, meta.uid, rec.ignoredUids)) {
+        return;
+      }
 
-      // 空帧为 TS3 发言结束标志，跳过解码
-      if (!v.data || v.data.byteLength === 0) return;
+      // 空帧或非标准 Opus 停麦/控制短帧直接跳过，彻底消除 libopus -4 OPUS_INVALID_PACKET 刷屏
+      if (!v.data || !isLikelyValidOpusFrame(v.data)) return;
 
       // 仅解码 Opus Voice (4) 与 Opus Music (5)
       if (v.codec !== Codec.OpusVoice && v.codec !== Codec.OpusMusic) return;
@@ -1096,12 +1130,15 @@ class RecapRecorderManager {
               console.log(
                 `[Recap] 随录随处理已派发第 ${plan.batchIndex + 1} 批 | ${batch.durationSec}s (${batch.format.toUpperCase()} ${(batch.audioBuffer.length / 1024).toFixed(0)}KB)${prevCtx ? " [含前情提要]" : ""}`
               );
+              const activeSpeakerNames = Array.from(rec.speakers.keys());
               const completed = await analyzeCompactAudioBatch({
                 baseUrl: rec.liveAiBaseUrl,
                 apiKey: rec.liveAiApiKey,
                 model: rec.liveAiModel,
                 batch,
                 prevContext: prevCtx,
+                activeSpeakers: activeSpeakerNames,
+                customGlossary: rec.liveAiCustomGlossary,
                 timeoutMs: 480_000,
                 maxAttempts: 1,
               });
@@ -1155,7 +1192,14 @@ class RecapRecorderManager {
       try {
         const members = rec.client.view.clientsIn(asChannelID(BigInt(rec.channelId)));
         const realHumans = members.filter(
-          (m) => !this.isIgnoredBot(m.nickname, m.id, rec.client.clientID)
+          (m) =>
+            !this.isIgnoredBot(
+              m.nickname,
+              m.id,
+              rec.client.clientID,
+              m.uid ? String(m.uid) : undefined,
+              rec.ignoredUids
+            )
         );
         if (realHumans.length === 0) {
           if (rec.emptySinceMs === null) {
@@ -1346,11 +1390,7 @@ class RecapRecorderManager {
         }))
         .sort((a, b) => a.offsetSec - b.offsetSec);
 
-      const startClock = new Date(rec.startedAt).toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      });
+      const startClock = formatClockInTimeZone(rec.startedAt);
 
       const liveCompletedObj: Record<string, RecapCachedAudioBatch> = {};
       for (const [idx, batchRes] of rec.liveCompletedBatches.entries()) {

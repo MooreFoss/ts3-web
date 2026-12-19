@@ -98,6 +98,8 @@ const settingsUpdateSchema = z.object({
   recapAiApiKey: z.string().optional(),
   recapAiAudioModel: z.string().optional(),
   recapAiSummaryModel: z.string().optional(),
+  recapSummaryReasoningEffort: z.enum(["", "low", "medium", "high"]).optional(),
+  recapCustomGlossary: z.string().max(4000).optional(),
   recapBotNickname: z.string().min(1).max(30).optional(),
   recapRetentionDays: z.coerce.number().min(1).max(365).optional(),
 });
