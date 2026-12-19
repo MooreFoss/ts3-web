@@ -1341,10 +1341,10 @@ class RecapRecorderManager {
         aiProgress: shouldAutoFinalizeAi ? 8 : 0,
         aiStage: shouldAutoFinalizeAi
           ? hasLiveCache || inFlightSnapshot.size > 0
-            ? `已继承 ${Object.keys(liveCompletedObj).length} 批随录缓存（在途 ${inFlightSnapshot.size} 批），正在接管并收尾战报...`
-            : "随录随处理已开启，正在自动流式听音并生成战报..."
+            ? `已继承录制中完成的 ${Object.keys(liveCompletedObj).length} 段语音理解，正在收尾生成回顾...`
+            : "正在听取录音并整理今晚回顾..."
           : rec.liveAiEnabled && !rec.liveAiPaused && effectiveSpeechSec < 20
-          ? "有效人声不足 20 秒，已保存录音（未自动扣费，可手动点击生成战报）"
+          ? "有效人声较短，已保存完整录音（可随时手动生成 AI 回顾）"
           : undefined,
         aiBatchCache: hasLiveCache
           ? {

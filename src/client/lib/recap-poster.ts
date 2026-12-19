@@ -125,7 +125,6 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
     : source.data.wordCloud || [];
   const stats = source.data.speakerStats;
   const highlights = isSession ? source.data.highlights : [];
-  const chapters = isSession ? source.data.aiReport?.chapters || [] : [];
   const events = isSession ? source.data.aiReport?.events || [] : source.data.events || [];
   const durationSec = isSession ? source.data.durationSec : source.data.totalDurationSec;
   const effectiveSec = isSession
@@ -195,31 +194,65 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
     }
     y += 36;
 
-    // 5. 战报综述卡片
+    // 5. 今晚回顾正文卡片（支持自然分段与可选小标题，像朋友发群里的清爽复盘）
     if (summary) {
-      ctx.font = `17px ${FONT_FAMILY}`;
-      const sumLines = wrapText(ctx, summary, CONTENT_W - 44);
-      const boxH = 34 + sumLines.length * 27;
+      const blocks = summary
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const hm = line.match(/^#{2,4}\s+(.+)$/);
+          if (hm) {
+            return { kind: "heading" as const, text: hm[1].trim(), lines: [hm[1].trim()] };
+          }
+          ctx.font = `17px ${FONT_FAMILY}`;
+          return { kind: "para" as const, text: line, lines: wrapText(ctx, line, CONTENT_W - 44) };
+        });
+
+      let innerH = 26;
+      blocks.forEach((b, bi) => {
+        if (b.kind === "heading") {
+          innerH += (bi > 0 ? 12 : 0) + 28;
+        } else {
+          innerH += b.lines.length * 27 + (bi < blocks.length - 1 ? 8 : 0);
+        }
+      });
+      const boxH = innerH + 14;
+
       if (!dryRun) {
         drawRoundedRect(ctx, PAD, y, CONTENT_W, boxH, 16);
         ctx.fillStyle = "rgba(255, 255, 255, 0.05)";
         ctx.fill();
         ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
         ctx.stroke();
-        ctx.fillStyle = "#e2e8f0";
+
         let sy = y + 32;
-        for (const l of sumLines) {
-          ctx.fillText(l, PAD + 22, sy);
-          sy += 27;
-        }
+        blocks.forEach((b, bi) => {
+          if (b.kind === "heading") {
+            if (bi > 0) sy += 12;
+            ctx.font = `bold 16px ${FONT_FAMILY}`;
+            ctx.fillStyle = "#7dd3fc";
+            ctx.fillText(`· ${b.text}`, PAD + 22, sy);
+            sy += 28;
+          } else {
+            ctx.font = `17px ${FONT_FAMILY}`;
+            ctx.fillStyle = "#e2e8f0";
+            for (const l of b.lines) {
+              ctx.fillText(l, PAD + 22, sy);
+              sy += 27;
+            }
+            if (bi < blocks.length - 1) sy += 8;
+          }
+        });
       }
       y += boxH + 20;
     }
 
-    // 6. MVP 颁奖卡（名称与颁奖词全部自适应换行，不再硬截 52 字）
-    if (mvp) {
+    // 6. MVP 颁奖卡（仅确实有出彩人物时展示）
+    if (mvp && mvp.speaker) {
       ctx.font = `bold 22px ${FONT_FAMILY}`;
-      const mvpTitleLines = wrapText(ctx, `${mvp.speaker} ·「${mvp.title}」`, CONTENT_W - 44);
+      const mvpTitleText = mvp.title ? `${mvp.speaker} ·「${mvp.title}」` : mvp.speaker;
+      const mvpTitleLines = wrapText(ctx, mvpTitleText, CONTENT_W - 44);
       ctx.font = `15px ${FONT_FAMILY}`;
       const mvpReasonLines = mvp.reason ? wrapText(ctx, mvp.reason, CONTENT_W - 44) : [];
       const boxH = 44 + mvpTitleLines.length * 30 + mvpReasonLines.length * 22 + 12;
@@ -237,7 +270,7 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
         drawBadgeDot(ctx, PAD + 26, y + 24, "#fbbf24");
         ctx.font = `bold 14px ${FONT_FAMILY}`;
         ctx.fillStyle = "#fcd34d";
-        ctx.fillText(isSession ? "本场最佳节目效果 MVP" : "今日最佳节目效果 MVP", PAD + 38, y + 29);
+        ctx.fillText(isSession ? "今晚焦点人物" : "今日焦点人物", PAD + 38, y + 29);
 
         let my = y + 58;
         ctx.font = `bold 22px ${FONT_FAMILY}`;
@@ -256,69 +289,8 @@ export function renderRecapPosterPng(source: PosterSource): { dataUrl: string; f
       y += boxH + 22;
     }
 
-    // 6.5 整晚剧情分幕（如有章节，每幕呈现编号、标题、时间与关键转折）
-    if (chapters.length > 0) {
-      if (!dryRun) {
-        drawBadgeDot(ctx, PAD + 6, y + 14, "#38bdf8");
-        ctx.font = `bold 19px ${FONT_FAMILY}`;
-        ctx.fillStyle = "#f1f5f9";
-        ctx.fillText(`今晚剧情分幕 (${chapters.length} 幕)`, PAD + 18, y + 20);
-      }
-      y += 36;
-
-      for (let i = 0; i < Math.min(6, chapters.length); i++) {
-        const ch = chapters[i];
-        const blurb = ch.highlightNote || ch.summary || "";
-        ctx.font = `14px ${FONT_FAMILY}`;
-        const blurbLines = blurb ? wrapText(ctx, blurb, CONTENT_W - 84).slice(0, 2) : [];
-        const rowH = Math.max(54, 36 + blurbLines.length * 20);
-
-        if (!dryRun) {
-          drawRoundedRect(ctx, PAD, y, CONTENT_W, rowH, 12);
-          ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
-          ctx.fill();
-          ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
-          ctx.stroke();
-
-          // 幕次序号胶囊
-          drawRoundedRect(ctx, PAD + 14, y + 12, 34, 22, 6);
-          ctx.fillStyle = "rgba(56, 189, 248, 0.24)";
-          ctx.fill();
-          ctx.font = `bold 12px monospace`;
-          ctx.fillStyle = "#bae6fd";
-          ctx.fillText(String(i + 1).padStart(2, "0"), PAD + 22, y + 27);
-
-          // 右侧时间范围
-          ctx.font = `12px monospace`;
-          const trW = ctx.measureText(ch.timeRange).width;
-          ctx.fillStyle = "#7dd3fc";
-          ctx.fillText(ch.timeRange, W - PAD - trW - 14, y + 26);
-
-          // 章节标题
-          ctx.font = `bold 16px ${FONT_FAMILY}`;
-          ctx.fillStyle = "#ffffff";
-          ctx.fillText(
-            truncateText(ctx, ch.title, CONTENT_W - trW - 92),
-            PAD + 58,
-            y + 27
-          );
-
-          // 关键剧情一句
-          ctx.font = `13px ${FONT_FAMILY}`;
-          ctx.fillStyle = "#cbd5e1";
-          let cy = y + 48;
-          for (const l of blurbLines) {
-            ctx.fillText(l, PAD + 58, cy);
-            cy += 20;
-          }
-        }
-        y += rowH + 10;
-      }
-      y += 12;
-    }
-
-    // 7. 精选高光名场面（优先展示手动+AI高光；无高光且无分幕时回退展示大事件）
-    const topHighlights = highlights.slice(0, chapters.length > 0 ? 4 : 6);
+    // 7. 精选高光名场面（优先展示手动+AI高光；无高光时回退展示关键时间点）
+    const topHighlights = highlights.slice(0, 5);
     if (topHighlights.length > 0) {
       if (!dryRun) {
         drawBadgeDot(ctx, PAD + 6, y + 14, "#fbbf24");

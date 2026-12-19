@@ -802,19 +802,21 @@ function buildSessionSummaryPrompt(
   candidates: AudioBatchParsed["highlightCandidates"]
 ): string {
   const speakerSummary = session.speakerStats
-    .map(
-      (s) =>
-        `- ${s.speaker}: 发言 ${s.speakingSec}s (${s.speakingRatio}%), ${s.utteranceCount}句, 平均${s.avgDb}dB, 峰值${s.peakDb}dB, 爆麦${s.clippingCount}次, 叠麦热度${s.overlapCount}`
-    )
+    .map((s) => {
+      const notes: string[] = [];
+      if (s.clippingCount >= 2) notes.push(`爆麦${s.clippingCount}次`);
+      if (s.overlapCount >= 12) notes.push("经常抢话叠麦");
+      return `- ${s.speaker}: 发言 ${formatClockSec(s.speakingSec)} (占比 ${s.speakingRatio}%), ${s.utteranceCount}句${notes.length > 0 ? ` · ${notes.join(" / ")}` : ""}`;
+    })
     .join("\n");
 
   const interactionSummary =
     session.interactions.length > 0
       ? session.interactions
           .slice(0, 6)
-          .map((i) => `- ${i.from} → ${i.to}: 接话 ${i.replyCount} 次（平均间隔 ${i.avgGapMs}ms）`)
+          .map((i) => `- ${i.from} → ${i.to}: 接话 ${i.replyCount} 次`)
           .join("\n")
-      : "暂无明显接话对";
+      : "暂无明显高频接话对";
 
   const songSummary =
     session.songMarks.length > 0
@@ -828,29 +830,30 @@ function buildSessionSummaryPrompt(
       ? candidates
           .map(
             (c, i) =>
-              `${i + 1}. [${c.origStartSec}s - ${c.origEndSec}s] (${c.category}) ${c.title} | ${c.speakers.join("、")} | ${c.reason}`
+              `${i + 1}. [${formatClockSec(c.origStartSec)} / ${c.origStartSec}s - ${c.origEndSec}s] (${c.category}) ${c.title} | ${c.speakers.join("、")} | ${c.reason}`
           )
           .join("\n")
-      : "无候选（可从下方对话时间轴中自行挑选最有趣的 1-3 段）";
+      : "无候选（可从下方对话时间轴中自行挑选最值得回听的 1-3 段）";
 
   const maxHighlights = session.durationSec < 90 ? 2 : 5;
-  const summaryLengthHint = session.durationSec >= 1800 ? "220-380字" : "120-240字";
-  const chapterCountHint =
-    batchSummaries.length >= 6 || session.effectiveSpeechSec >= 2400
-      ? "4-6幕"
-      : batchSummaries.length >= 3 || session.effectiveSpeechSec >= 600
-      ? "3-5幕"
-      : "1-3幕";
+  const isLongSession = session.durationSec >= 1200 || batchSummaries.length >= 3;
+  const summaryGuide = isLongSession
+    ? "260-520字。请用熟人老友在群里复盘的轻松口吻串起整晚从开头到结尾的经过：仅在真正换了游戏、换了大话题或气氛明显反转时自然分段（每段前可加一行 `### 简短口语小标题`，如 `### 开局先立 Flag`，绝不要用“第一幕/第二幕”舞台剧编号）；提及具体名场面或反转时，直接在句中自然附上对应时间标记 `[MM:SS]` 或 `[H:MM:SS]`（例如 `刚说完别被阴，中路草丛就蹦出五个人 [00:19]`）方便群友点击直跳原声。"
+    : "120-260字。请用熟人老友在群里复盘的轻松口吻自然写成 1-2 段舒服的话（不用硬拆小标题）；提及具体笑点或转折时，直接在句中自然附上对应时间标记 `[MM:SS]`（例如 `[00:19]`）方便群友点击直跳原声。";
 
-  return `你是一名极具网感、幽默风趣但不恶毒的「TeamSpeak 开黑战报主笔」。请根据本场开黑的全时段剧情小结、均匀覆盖全场的原声情绪对话稿、声学数据和点歌记录，生成一份剧情连贯、层次分明、适合发到群里大家乐呵的《开黑战报》。
+  return `你就像昨晚也在 TeamSpeak 语音房里一起开黑的熟人老友，现在随手帮大家写一份轻松、真实、好读的《今晚回顾》。
+写作原则：
+- **自然真实，拒绝 AI 腔**：热闹爆笑/红温反转时自然写活；平淡摸鱼吹水局就如实写得轻松有趣，绝不强行凹震惊体、不强行制造戏剧冲突、不硬玩尬梗。
+- **不说理工参数**：正文和点评里禁止念出“-18dB”“均音”这类参数，只有真的爆麦喊破音或话特别多/特别安静时才用人话顺嘴调侃。
+- **宁缺毋滥**：没有特别出圈的 MVP 可以不颁；没说出金句或口头禅的成员直接留空，绝不硬凑。
 
 【基础信息】
-- 频道: ${session.channelName} | 日期: ${session.dayKey} | 总时长: ${formatClockSec(session.durationSec)} (${session.durationSec}秒) | 有效人声: ${session.effectiveSpeechSec}秒
+- 频道: ${session.channelName} | 日期: ${session.dayKey} | 总时长: ${formatClockSec(session.durationSec)} (${session.durationSec}秒) | 有效人声: ${formatClockSec(session.effectiveSpeechSec)}
 
-【声学统计】
+【发言概况】
 ${speakerSummary || "暂无说话人统计"}
 
-【互动接话关系】
+【常接话的组合】
 ${interactionSummary}
 
 【本场播放歌单】
@@ -867,47 +870,37 @@ ${balancedTranscript}
 
 请严格输出一个纯 JSON 对象（不要任何多余说明），结构如下：
 {
-  "headline": "12-26字有画面感的新闻头条式标题",
-  "subtitle": "一句话副标题概括整场氛围转折（从开局到收尾）",
-  "overallMood": "2-6字整体氛围词，如：欢乐互怼 / 红温翻盘 / 深夜emo / 爆笑整活",
-  "summary": "${summaryLengthHint}幽默生动的本场开黑总览，重在高度概括整晚主线与人物弧光，不要把每一幕流水账复述一遍",
-  "chapters": [
-    {
-      "title": "6-16字纯章节标题（不要自带“第一幕：”编号前缀，如：自信五排立下夜宵Flag）",
-      "startSec": 0,
-      "endSec": 600,
-      "mood": "2-4字本幕氛围",
-      "summary": "45-95字讲清本幕剧情转折、如何承接上幕或为后文埋下伏笔",
-      "highlightNote": "一句话点出本幕最出圈的金句或名场面（可选）"
-    }
-  ],
+  "headline": "10-24字自然贴切的标题（像朋友发群里的标题，不要强行震惊体）",
+  "subtitle": "一句轻松的话点明今晚的基调或转折",
+  "overallMood": "2-6字整体氛围词，如：欢乐互怼 / 红温翻盘 / 摸鱼吹水 / 深夜听歌",
+  "summary": "${summaryGuide}",
   "mvp": {
-    "speaker": "本场最具节目效果的成员昵称",
-    "title": "4-8字 MVP 封号",
-    "reason": "一句话颁奖词"
+    "speaker": "确实特别出彩或最有节目效果的成员昵称（平淡局没有明显人选时整个 mvp 字段填 null）",
+    "title": "3-8字顺口外号",
+    "reason": "一句自然真诚的理由"
   },
   "events": [
     {
       "offsetSec": 45,
-      "title": "精确到具体瞬间的事件短标题（将自动归类到对应章节下方作为精准跳转锚点）",
-      "description": "1句简洁经过描写",
+      "title": "简短事件锚点标题（挑 2-6 个真正值得回听/剪辑的关键瞬间，没那么多就不硬凑）",
+      "description": "1句简短说明",
       "mood": "情绪词",
       "speakers": ["成员A"]
     }
   ],
   "personas": [
     {
-      "speaker": "成员昵称（必须覆盖所有参与发言的成员）",
-      "title": "4-8字专属趣味称号，如：本场分贝之王 / 甩锅艺术家 / 幽灵队友",
-      "badge": "1个代表性的 Emoji",
-      "mood": "本场主要情绪",
-      "catchphrases": ["口头禅1", "口头禅2"],
-      "bestQuote": "本场最具代表性的一句真实原话金句",
-      "roast": "1-2句风趣锐评（结合他的分贝/时长/发言内容）"
+      "speaker": "成员昵称",
+      "title": "3-8字贴切标签（只给发过不少言的成员起，只说一两句的留简短真实描述如：路过打招呼）",
+      "badge": "1个贴切 Emoji",
+      "mood": "本场常见状态",
+      "catchphrases": ["确实反复说过的词，没有就返回空数组 []"],
+      "bestQuote": "确实值得记住的一句原话，没有就返回空字符串 \"\"",
+      "roast": "1-2句像朋友聊天的自然点评，不要硬扯分贝数值"
     }
   ],
   "wordCloud": [
-    { "word": "高频词/原话热梗（尽量取自原话词汇便于点击检索）", "weight": 10 }
+    { "word": "对话里真实出现的高频词或热梗（便于点击直跳原声）", "weight": 10 }
   ],
   "speakerWords": {
     "成员昵称": [{ "word": "原话高频词", "weight": 8 }]
@@ -916,8 +909,8 @@ ${balancedTranscript}
     {
       "startSec": 12.0,
       "endSec": 24.0,
-      "title": "6-16字高光音频标题",
-      "reason": "一句话推荐理由",
+      "title": "6-16字自然好懂的高光标题",
+      "reason": "一句话说明为啥值得回听",
       "category": "funny|rage|quote|chaos|moment",
       "speakers": ["成员A"]
     }
@@ -925,11 +918,9 @@ ${balancedTranscript}
 }
 
 约束：
-1. chapters 按时间顺序拆出 ${chapterCountHint}，覆盖 [0, ${Math.floor(session.durationSec)}] 全程且相邻幕次首尾衔接不重叠；标题不要加“第一幕/01”前缀。
-2. events 侧重精确时间点（offsetSec），供用户在对应章节里一键定位与剪辑，避免和章节摘要逐字重复。
-3. selectedHighlights 精选 1-${maxHighlights} 个最值得回放的片段，startSec/endSec 必须在 [0, ${Math.floor(session.durationSec)}] 范围内且区间互相尽量不重叠。
-4. wordCloud 给出 12-26 个有意思的词/梗（尽量用对话里真实出现过的词，方便点击直接跳转原声），weight 取 1-10。
-5. 所有内容必须基于真实听到的内容和统计数据，严禁凭空捏造不存在的对话。`;
+1. summary 中嵌入的 [MM:SS] 或 [H:MM:SS] 时间戳必须来自上方真实对话时间（在 0 到 ${formatClockSec(session.durationSec)} 之间），严禁编造时间或不存在的对话。
+2. selectedHighlights 精选 1-${maxHighlights} 个最值得回听的片段，startSec/endSec 必须在 [0, ${Math.floor(session.durationSec)}] 范围内且区间互相尽量不重叠。
+3. wordCloud 给出 8-24 个对话里真实出现过的词或梗（少就少给，不硬凑），weight 取 1-10。`;
 }
 
 /** 构造可供下一批使用的轻量只读前情提要（0 额外音频 Token） */
@@ -1122,10 +1113,7 @@ export async function analyzeRecapSession(
     if (fullCacheHit) {
       finalCache = structuredClone(existingCache!);
       reusedCount = finalCache.totalBatches;
-      await reportProgress(
-        68,
-        `已 100% 命中 ${finalCache.totalBatches} 批原声缓存（跳过解码、0 音频 Token），正在重写战报...`
-      );
+      await reportProgress(68, "正在复用已有语音理解结果，重新整理今晚回顾...");
     } else {
       if (!hasAudioFile) {
         throw new Error("该场次的完整录音文件不存在，无法进行原声分析");
@@ -1133,10 +1121,7 @@ export async function analyzeRecapSession(
 
       const batchMaxSec =
         (!options.forceRestart && existingCache?.maxBatchSec) || getAudioBatchMaxSec();
-      await reportProgress(
-        10,
-        `正在衔接不可变批次并规划尾部（单批 ≤ ${Math.round(batchMaxSec / 60)} 分钟 32k MP3 流式听音）...`
-      );
+      await reportProgress(10, "正在整理待听语音段落...");
 
       const committedPlans =
         !options.forceRestart && Array.isArray(existingCache?.committedPlans)
@@ -1177,7 +1162,7 @@ export async function analyzeRecapSession(
         updatedAt: Date.now(),
       };
 
-      await reportProgress(12, "正在准备流式听音队列...", (cur) => {
+      await reportProgress(12, "正在准备语音理解队列...", (cur) => {
         cur.aiBatchCache = structuredClone(finalCache);
       });
 
@@ -1192,7 +1177,7 @@ export async function analyzeRecapSession(
         const pct = 15 + Math.round((doneCountNow / batchPlans.length) * 53);
         await reportProgress(
           pct,
-          `原声听音已完成 ${doneCountNow}/${batchPlans.length} 批（已断点存档）...`,
+          `已听完 ${doneCountNow}/${batchPlans.length} 段语音...`,
           (cur) => {
             if (
               !cur.aiBatchCache ||
@@ -1252,7 +1237,7 @@ export async function analyzeRecapSession(
       if (inFlightWatchers.length > 0) {
         await reportProgress(
           15 + Math.round((doneCount / batchPlans.length) * 52),
-          `正在接管 ${inFlightWatchers.length} 个随录在途听音任务（零重复扣费）...`
+          `正在等待录制中已发出的 ${inFlightWatchers.length} 段语音分析完成...`
         );
         await Promise.allSettled(inFlightWatchers);
       }
@@ -1266,8 +1251,8 @@ export async function analyzeRecapSession(
       if (pendingIndices.length > 0) {
         const initMsg =
           reusedCount > 0
-            ? `已复用 ${reusedCount} 批随录/断点缓存，正在流式听音补齐剩余 ${pendingIndices.length} 批...`
-            : `正在并发流式听音分析 (${doneCount}/${batchPlans.length} 批)...`;
+            ? `已复用 ${reusedCount} 段进度，正在补听剩余 ${pendingIndices.length} 段语音...`
+            : `正在听取并理解原声 (${doneCount}/${batchPlans.length} 段)...`;
         await reportProgress(15 + Math.round((doneCount / batchPlans.length) * 52), initMsg);
 
         let cursor = 0;
@@ -1402,7 +1387,7 @@ export async function analyzeRecapSession(
     }
 
     // 4. 按全时段活跃窗口动态预算生成整场开黑战报
-    await reportProgress(75, "正在汇总全时段剧情，撰写开黑战报与个人画像...");
+    await reportProgress(75, "正在整理今晚回顾与成员点评...");
     const balancedTranscript = buildBalancedTranscriptDigest(
       allEntries,
       allCandidates,
@@ -1480,7 +1465,7 @@ export async function analyzeRecapSession(
     }
 
     // 5. 先剪辑新的 AI 高光文件，成功保存后再清理旧自动高光文件（防止剪辑中途失败把旧高光删没）
-    await reportProgress(88, "正在从完整录音精准剪辑高光名场面...");
+    await reportProgress(88, "正在剪辑精选高光片段...");
     const highlightsDir = getSessionHighlightsDir(snapshot.id);
     const highlightSpecs =
       Array.isArray(reportRaw.selectedHighlights) && reportRaw.selectedHighlights.length > 0

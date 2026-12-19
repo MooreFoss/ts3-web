@@ -111,6 +111,19 @@ function fmtDur(sec: number): string {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
+/** 将正文中的 MM:SS 或 H:MM:SS 时间标签解析为秒数 */
+function parseClockTokenToSec(token: string): number | null {
+  const parts = token.split(":").map((n) => Number(n));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
 function fmtBytes(bytes: number): string {
   if (!bytes) return "0 KB";
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -171,7 +184,7 @@ export default function RecapTab({
   });
   const [subTab, setSubTab] = useState<RecapSubTab>("report");
   const [showLiveDrafts, setShowLiveDrafts] = useState(false);
-  const [expandedChapterEvents, setExpandedChapterEvents] = useState<Record<number, boolean>>({});
+  const [showEventAnchors, setShowEventAnchors] = useState(false);
   const [viewDailyKey, setViewDailyKey] = useState<string | null>(null);
   const [showAiDetails, setShowAiDetails] = useState(false);
 
@@ -375,80 +388,89 @@ export default function RecapTab({
     [channels]
   );
 
-  // 零成本本地声学趣味之最
-  const acousticAwards = useMemo(() => {
+  // 仅当真正满足有意义的门槛时才生成紧凑趣闻条（不再硬凑 6 张彩卡，也不把 48% 占比颁成幽灵队友）
+  const memberHighlights = useMemo(() => {
     if (!safeDetail || safeDetail.speakerStats.length === 0) return [];
     const stats = safeDetail.speakerStats;
-    const awards: Array<{ icon: string; badge: string; winner: string; metric: string; color: string }> = [];
+    const list: Array<{ icon: string; label: string; value: string; tone: string }> = [];
 
-    const talker = stats[0];
-    awards.push({
-      icon: "🗣️",
-      badge: "本场话痨王",
-      winner: talker.speaker,
-      metric: `${fmtDur(talker.speakingSec)} · ${talker.utteranceCount} 句 (${talker.speakingRatio}%)`,
-      color: "from-sky-500/18 to-blue-500/10 border-sky-400/30",
-    });
+    if (stats.length >= 2 && stats[0].speakingRatio >= 40) {
+      list.push({
+        icon: "🗣️",
+        label: "话最多",
+        value: `${stats[0].speaker} (${stats[0].speakingRatio}%)`,
+        tone: "bg-sky-500/12 border-sky-400/25 text-sky-200",
+      });
+    }
 
-    const loudestPeak = [...stats].sort((a, b) =>
-      b.clippingCount !== a.clippingCount ? b.clippingCount - a.clippingCount : b.peakDb - a.peakDb
-    )[0];
-    awards.push({
-      icon: "📢",
-      badge: loudestPeak.clippingCount > 0 ? "红温爆麦王" : "本场分贝王",
-      winner: loudestPeak.speaker,
-      metric:
-        loudestPeak.clippingCount > 0
-          ? `爆麦 ${loudestPeak.clippingCount} 次 · 峰值 ${loudestPeak.peakDb}dB`
-          : `峰值 ${loudestPeak.peakDb}dB · 均音 ${loudestPeak.avgDb}dB`,
-      color: "from-rose-500/18 to-orange-500/10 border-rose-400/30",
-    });
-
-    if (stats.length >= 2) {
-      const loudestAvg = [...stats].sort((a, b) => b.avgDb - a.avgDb)[0];
-      awards.push({
-        icon: "🔊",
-        badge: "天然大嗓门",
-        winner: loudestAvg.speaker,
-        metric: `平均音量 ${loudestAvg.avgDb}dB`,
-        color: "from-amber-500/18 to-yellow-500/10 border-amber-400/30",
+    const clipper = [...stats].sort((a, b) => b.clippingCount - a.clippingCount)[0];
+    if (clipper && clipper.clippingCount >= 2) {
+      list.push({
+        icon: "🔥",
+        label: "爆麦达人",
+        value: `${clipper.speaker} (${clipper.clippingCount}次)`,
+        tone: "bg-rose-500/12 border-rose-400/25 text-rose-200",
       });
     }
 
     const overlapper = [...stats].sort((a, b) => b.overlapCount - a.overlapCount)[0];
-    if (overlapper && overlapper.overlapCount > 0) {
-      awards.push({
+    if (overlapper && overlapper.overlapCount >= 10) {
+      list.push({
         icon: "⚡",
-        badge: "抢麦叠麦王",
-        winner: overlapper.speaker,
-        metric: `叠麦热度 ${overlapper.overlapCount}`,
-        color: "from-purple-500/18 to-fuchsia-500/10 border-purple-400/30",
+        label: "最爱抢话",
+        value: overlapper.speaker,
+        tone: "bg-purple-500/12 border-purple-400/25 text-purple-200",
       });
     }
 
-    if (stats.length >= 2) {
-      const ghost = stats[stats.length - 1];
-      awards.push({
-        icon: "👻",
-        badge: "幽灵队友",
-        winner: ghost.speaker,
-        metric: `仅说 ${ghost.utteranceCount} 句 (${fmtDur(ghost.speakingSec)})`,
-        color: "from-slate-500/20 to-slate-700/10 border-white/15",
-      });
+    if (stats.length >= 3) {
+      const quiet = stats[stats.length - 1];
+      if (quiet.speakingRatio < 12) {
+        list.push({
+          icon: "👻",
+          label: "最安静",
+          value: `${quiet.speaker} (${fmtDur(quiet.speakingSec)})`,
+          tone: "bg-white/6 border-white/12 text-slate-300",
+        });
+      }
     }
 
-    if (safeDetail.interactions.length > 0) {
+    if (safeDetail.interactions.length > 0 && safeDetail.interactions[0].replyCount >= 5) {
       const cp = safeDetail.interactions[0];
-      awards.push({
+      list.push({
         icon: "🤝",
-        badge: "最强秒回捧哏",
-        winner: `${cp.from} → ${cp.to}`,
-        metric: `接话 ${cp.replyCount} 次 · ${(cp.avgGapMs / 1000).toFixed(1)}s响应`,
-        color: "from-emerald-500/18 to-teal-500/10 border-emerald-400/30",
+        label: "最爱接话",
+        value: `${cp.from} → ${cp.to} (${cp.replyCount}次)`,
+        tone: "bg-emerald-500/12 border-emerald-400/25 text-emerald-200",
       });
     }
 
-    return awards;
+    return list;
+  }, [safeDetail]);
+
+  // 合并后的成员列表（发言统计 + AI 个人点评合二为一，不再在成员页重复展示两遍）
+  const mergedMembers = useMemo(() => {
+    if (!safeDetail) return [];
+    const personaMap = new Map(
+      (safeDetail.aiReport?.personas || []).map((p) => [p.speaker, p])
+    );
+    const seen = new Set<string>();
+    const list: Array<{
+      speaker: string;
+      stat?: RecapSessionDetail["speakerStats"][number];
+      persona?: NonNullable<RecapSessionDetail["aiReport"]>["personas"][number];
+    }> = [];
+
+    for (const st of safeDetail.speakerStats) {
+      seen.add(st.speaker);
+      list.push({ speaker: st.speaker, stat: st, persona: personaMap.get(st.speaker) });
+    }
+    for (const p of safeDetail.aiReport?.personas || []) {
+      if (!seen.has(p.speaker)) {
+        list.push({ speaker: p.speaker, persona: p });
+      }
+    }
+    return list;
   }, [safeDetail]);
 
   // 逐字稿过滤
@@ -1075,16 +1097,16 @@ export default function RecapTab({
                       <Zap className="w-3 h-3" />
                     )}
                     <span>
-                      已完成 {status.liveProcessedBatches || 0} 批
+                      已听完 {status.liveProcessedBatches || 0} 段
                       {(status.liveInFlightBatches || 0) > 0
-                        ? ` · 听音中 ${status.liveInFlightBatches}`
+                        ? ` · 听音中`
                         : ""}
                       {(status.liveFailedBatches || 0) > 0
-                        ? ` · 待补跑 ${status.liveFailedBatches}`
+                        ? ` · 待补听 ${status.liveFailedBatches}`
                         : ""}
                       {status.liveAiPaused
-                        ? " · 已暂停派发"
-                        : ` · 下一批 ${fmtDur(status.liveQueuedSpeechSec || 0)}/${fmtDur(
+                        ? " · 已暂停"
+                        : ` · 下一段 ${fmtDur(status.liveQueuedSpeechSec || 0)}/${fmtDur(
                             status.liveBatchTargetSec || 480
                           )}`}
                     </span>
@@ -1097,7 +1119,7 @@ export default function RecapTab({
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/18 hover:bg-sky-500/28 text-sky-200 border border-sky-400/30 transition-colors"
                   >
                     <Sparkles className="w-3 h-3" />
-                    <span>实时剧情草稿 ({status.liveDraftSummaries.length})</span>
+                    <span>已听片段速览 ({status.liveDraftSummaries.length})</span>
                     {showLiveDrafts ? (
                       <ChevronUp className="w-3 h-3" />
                     ) : (
@@ -1471,13 +1493,13 @@ export default function RecapTab({
                           <div className="font-medium text-white flex items-center gap-1.5">
                             <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                             {safeDetail.aiStatus === "error"
-                              ? "上次 AI 分析中断（已完成批次已自动断点存档）"
-                              : safeDetail.aiStage || "手动触发 AI 原声多模态分析 & 自动剪辑高光"}
+                              ? "上次生成中断，可从已完成进度继续"
+                              : safeDetail.aiStage || "完整录音已保存，随时可生成今晚回顾与高光"}
                           </div>
                           <p className="text-[11px] text-slate-400">
                             {safeDetail.aiStatus === "error"
                               ? safeDetail.aiError
-                              : `剔除静音后约 ${fmtDur(safeDetail.effectiveSpeechSec)} 有效人声（预估音频输入 ~${estimatedAudioTokens.toLocaleString()} tokens）`}
+                              : `本场有效发言约 ${fmtDur(safeDetail.effectiveSpeechSec)} · ${safeDetail.speakerCount} 人参与`}
                           </p>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
@@ -1494,12 +1516,13 @@ export default function RecapTab({
                               type="button"
                               disabled={!safeDetail.audioAvailable && cachedBatchCount === 0}
                               onClick={() => onTriggerAnalyze(safeDetail.id, { forceRestart: false })}
+                              title={`预估音频输入约 ${estimatedAudioTokens.toLocaleString()} tokens`}
                               className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 shadow-md"
                             >
                               <Sparkles className="w-3.5 h-3.5" />
                               {cachedBatchCount > 0
-                                ? `继续生成 (${cachedBatchCount}${cachedTotalBatches > 0 ? `/${cachedTotalBatches}` : ""} 批已存档)`
-                                : "生成 AI 原声战报 & 剪高光"}
+                                ? `继续生成 (${cachedBatchCount}${cachedTotalBatches > 0 ? `/${cachedTotalBatches}` : ""} 段已听完)`
+                                : "生成今晚回顾 & 剪高光"}
                             </button>
                           )}
                         </div>
@@ -1619,216 +1642,107 @@ export default function RecapTab({
                     })}
                   </div>
 
-                  {/* ==================== 分区 1：战报（首屏直达乐子） ==================== */}
+                  {/* ==================== 分区 1：战报（自然熟人复盘 + 文内可点时间戳 + Top 3 高光） ==================== */}
                   {subTab === "report" && (
                     <div className="space-y-4">
-                      {/* 综述 & MVP */}
+                      {/* 今晚回顾正文（自然分段 + 文内 [MM:SS] 点击直跳原声）& 可选 MVP */}
                       {safeDetail.aiReport && (
-                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
-                          <p className="text-sm text-slate-200 leading-relaxed whitespace-pre-line">
-                            {safeDetail.aiReport.summary}
-                          </p>
-                          {safeDetail.aiReport.mvp && (
-                            <div className="rounded-xl bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-rose-500/15 border border-amber-400/30 p-3 flex items-start gap-3">
-                              <Crown className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 sm:p-5 space-y-4">
+                          <div className="space-y-2.5">
+                            {safeDetail.aiReport.summary
+                              .split(/\r?\n/)
+                              .map((rawLine) => rawLine.trim())
+                              .filter(Boolean)
+                              .map((line, lineIdx) => {
+                                const headingMatch = line.match(/^#{2,4}\s+(.+)$/);
+                                if (headingMatch) {
+                                  return (
+                                    <h4
+                                      key={lineIdx}
+                                      className="text-xs sm:text-sm font-semibold text-sky-200 pt-2 first:pt-0 flex items-center gap-1.5"
+                                    >
+                                      <span className="w-1.5 h-1.5 rounded-full bg-sky-400/80 shrink-0" />
+                                      <span>{headingMatch[1].trim()}</span>
+                                    </h4>
+                                  );
+                                }
+                                // 解析正文内嵌的 [MM:SS] 或 [H:MM:SS] 时间标记为可点击播放小胶囊
+                                const tokenRegex = /[\[【](\d{1,2}:\d{2}(?::\d{2})?)[\]】]/g;
+                                const nodes: React.ReactNode[] = [];
+                                let lastPos = 0;
+                                let m: RegExpExecArray | null;
+                                while ((m = tokenRegex.exec(line)) !== null) {
+                                  if (m.index > lastPos) {
+                                    nodes.push(line.slice(lastPos, m.index));
+                                  }
+                                  const clockStr = m[1];
+                                  const sec = parseClockTokenToSec(clockStr);
+                                  if (sec !== null && sec <= effectiveDuration + 10) {
+                                    const clampedSec = Math.min(effectiveDuration, sec);
+                                    const isNearNow =
+                                      mainPlaying && Math.abs(audioCurrentTime - clampedSec) <= 8;
+                                    nodes.push(
+                                      safeDetail.audioAvailable ? (
+                                        <button
+                                          key={`${lineIdx}-${m.index}`}
+                                          type="button"
+                                          onClick={() => seekMainAudio(clampedSec, true)}
+                                          className={`inline-flex items-center gap-0.5 mx-1 px-1.5 py-0.5 rounded-md font-mono text-[11px] align-baseline border transition-colors ${
+                                            isNearNow
+                                              ? "bg-sky-400/30 border-sky-300/60 text-white"
+                                              : "bg-sky-500/15 hover:bg-sky-500/30 border-sky-400/25 text-sky-200"
+                                          }`}
+                                          title={`点击从 ${clockStr} 听原声`}
+                                        >
+                                          ▶ {clockStr}
+                                        </button>
+                                      ) : (
+                                        <span
+                                          key={`${lineIdx}-${m.index}`}
+                                          className="inline-block mx-1 px-1.5 py-0.5 rounded-md font-mono text-[11px] bg-white/6 text-slate-400"
+                                        >
+                                          {clockStr}
+                                        </span>
+                                      )
+                                    );
+                                  } else {
+                                    nodes.push(m[0]);
+                                  }
+                                  lastPos = m.index + m[0].length;
+                                }
+                                if (lastPos < line.length) {
+                                  nodes.push(line.slice(lastPos));
+                                }
+                                return (
+                                  <p
+                                    key={lineIdx}
+                                    className="text-sm text-slate-200 leading-7 tracking-[0.01em]"
+                                  >
+                                    {nodes}
+                                  </p>
+                                );
+                              })}
+                          </div>
+
+                          {/* 仅当 AI 确实认为有出彩 MVP 时才展示，平淡局不硬颁 */}
+                          {safeDetail.aiReport.mvp && safeDetail.aiReport.mvp.speaker && (
+                            <div className="rounded-xl bg-gradient-to-r from-amber-500/14 via-orange-500/8 to-rose-500/12 border border-amber-400/25 p-3 flex items-start gap-3">
+                              <Crown className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
                               <div className="text-xs space-y-0.5">
                                 <div className="text-amber-200 font-semibold">
-                                  本场 MVP：{safeDetail.aiReport.mvp.speaker} ·「{safeDetail.aiReport.mvp.title}」
+                                  今晚焦点：{safeDetail.aiReport.mvp.speaker}
+                                  {safeDetail.aiReport.mvp.title ? ` ·「${safeDetail.aiReport.mvp.title}」` : ""}
                                 </div>
-                                <p className="text-amber-100/80">{safeDetail.aiReport.mvp.reason}</p>
+                                {safeDetail.aiReport.mvp.reason && (
+                                  <p className="text-amber-100/80 leading-relaxed">
+                                    {safeDetail.aiReport.mvp.reason}
+                                  </p>
+                                )}
                               </div>
                             </div>
                           )}
                         </div>
                       )}
-
-                      {/* 整晚分幕剧情 + 归属事件合一时间轴（播放中自动高亮当前章节；旧战报无分幕时回退下方独立事件线） */}
-                      {safeDetail.aiReport?.chapters && safeDetail.aiReport.chapters.length > 0 && (() => {
-                        const chapters = safeDetail.aiReport!.chapters!;
-                        const allEvents = safeDetail.aiReport!.events || [];
-                        // 按时间区间把每个大事件精准归属到对应章节
-                        const chapterEvents: Array<typeof allEvents> = chapters.map(() => []);
-                        for (const ev of allEvents) {
-                          let targetIdx = chapters.findIndex(
-                            (ch, i) =>
-                              ev.offsetSec >= ch.startSec &&
-                              (ev.offsetSec <= ch.endSec || i === chapters.length - 1)
-                          );
-                          if (targetIdx < 0) {
-                            targetIdx = chapters.reduce(
-                              (best, ch, i) =>
-                                Math.abs(ev.offsetSec - ch.startSec) <
-                                Math.abs(ev.offsetSec - chapters[best].startSec)
-                                  ? i
-                                  : best,
-                              0
-                            );
-                          }
-                          chapterEvents[targetIdx].push(ev);
-                        }
-
-                        return (
-                          <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                                <Sparkles className="w-4 h-4 text-sky-300" />
-                                整晚剧情分幕
-                              </h4>
-                              <span className="text-[11px] text-slate-400">
-                                {safeDetail.audioAvailable
-                                  ? `共 ${chapters.length} 幕 · 点击播放直跳该幕，展开可定位具体事件`
-                                  : `共 ${chapters.length} 幕 · 完整录音已过期${
-                                      safeDetail.highlights.length > 0
-                                        ? `（仍可播放 ${safeDetail.highlights.length} 段高光）`
-                                        : ""
-                                    }`}
-                              </span>
-                            </div>
-                            <div className="space-y-2.5">
-                              {chapters.map((ch, idx) => {
-                                const evs = chapterEvents[idx] || [];
-                                const isPlayingHere =
-                                  mainPlaying &&
-                                  audioCurrentTime >= ch.startSec &&
-                                  audioCurrentTime <= Math.max(ch.endSec, ch.startSec + 1);
-                                const isExpanded = Boolean(expandedChapterEvents[idx]);
-                                return (
-                                  <div
-                                    key={`${ch.startSec}-${idx}`}
-                                    className={`relative pl-4 py-3 pr-3 rounded-xl border transition-colors ${
-                                      isPlayingHere
-                                        ? "bg-sky-500/12 border-sky-400/45 shadow-sm shadow-sky-950/40"
-                                        : "bg-black/22 border-white/8 hover:border-sky-400/30"
-                                    }`}
-                                  >
-                                    <span
-                                      className={`absolute left-0 top-3 bottom-3 w-1 rounded-r-full ${
-                                        isPlayingHere
-                                          ? "bg-sky-400"
-                                          : "bg-gradient-to-b from-sky-400/80 to-indigo-500/60"
-                                      }`}
-                                    />
-                                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 border border-sky-400/30">
-                                          {String(idx + 1).padStart(2, "0")}
-                                        </span>
-                                        <span className="text-xs sm:text-sm font-semibold text-white">
-                                          {ch.title}
-                                        </span>
-                                        {ch.mood && (
-                                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/8 text-slate-300">
-                                            {ch.mood}
-                                          </span>
-                                        )}
-                                        {isPlayingHere && (
-                                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/25 text-sky-200">
-                                            播放中
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="flex items-center gap-1.5 shrink-0">
-                                        {evs.length > 0 && (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setExpandedChapterEvents((prev) => ({
-                                                ...prev,
-                                                [idx]: !prev[idx],
-                                              }))
-                                            }
-                                            className="px-2 py-1 rounded-lg bg-white/6 hover:bg-white/12 text-[11px] text-slate-300 flex items-center gap-1 transition-colors"
-                                          >
-                                            <span>{evs.length} 事件</span>
-                                            {isExpanded ? (
-                                              <ChevronUp className="w-3 h-3" />
-                                            ) : (
-                                              <ChevronDown className="w-3 h-3" />
-                                            )}
-                                          </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          disabled={!safeDetail.audioAvailable}
-                                          onClick={() => seekMainAudio(ch.startSec, true)}
-                                          className="font-mono text-xs px-2.5 py-1 rounded-lg bg-sky-500/18 hover:bg-sky-500/30 disabled:opacity-40 text-sky-200 transition-colors"
-                                          title={
-                                            safeDetail.audioAvailable
-                                              ? "点击从本幕开头播放原声"
-                                              : "完整录音已过期"
-                                          }
-                                        >
-                                          ▶ {ch.timeRange}
-                                        </button>
-                                      </div>
-                                    </div>
-                                    <p className="text-xs text-slate-300 leading-relaxed mt-1.5">
-                                      {ch.summary}
-                                    </p>
-                                    {ch.highlightNote && (
-                                      <div className="mt-1.5 text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-400/20 rounded-lg px-2.5 py-1">
-                                        💡 {ch.highlightNote}
-                                      </div>
-                                    )}
-                                    {isExpanded && evs.length > 0 && (
-                                      <div className="mt-2.5 pt-2 border-t border-white/8 space-y-1.5">
-                                        {evs.map((ev, eIdx) => (
-                                          <div
-                                            key={`${ev.offsetSec}-${eIdx}`}
-                                            className="flex items-start gap-2 p-2 rounded-lg bg-black/25 border border-white/5"
-                                          >
-                                            <button
-                                              type="button"
-                                              disabled={!safeDetail.audioAvailable}
-                                              onClick={() => seekMainAudio(ev.offsetSec, true)}
-                                              className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/28 disabled:opacity-40 text-sky-300"
-                                            >
-                                              ▶ {ev.timeLabel}
-                                            </button>
-                                            <div className="min-w-0 flex-1 text-xs">
-                                              <div className="flex items-center gap-1.5 flex-wrap">
-                                                <span className="font-medium text-white">
-                                                  {ev.title}
-                                                </span>
-                                                {ev.mood && (
-                                                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-white/8 text-slate-300">
-                                                    {ev.mood}
-                                                  </span>
-                                                )}
-                                              </div>
-                                              {ev.description && (
-                                                <p className="text-[11px] text-slate-400 mt-0.5">
-                                                  {ev.description}
-                                                </p>
-                                              )}
-                                            </div>
-                                            {safeDetail.audioAvailable && (
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  openCustomClipAt(
-                                                    Math.max(0, ev.offsetSec - 2),
-                                                    ev.offsetSec + 12,
-                                                    ev.title
-                                                  )
-                                                }
-                                                className="shrink-0 p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200"
-                                                title="把这一段剪成高光"
-                                              >
-                                                <Scissors className="w-3.5 h-3.5" />
-                                              </button>
-                                            )}
-                                          </div>
-                                        ))}
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })()}
 
                       {/* 精选 Top 3 高光速听入口 */}
                       {safeDetail.highlights.length > 0 && (
@@ -1901,79 +1815,78 @@ export default function RecapTab({
                         </div>
                       )}
 
-                      {/* 零成本「本场趣味声学之最」徽章墙 */}
-                      {acousticAwards.length > 0 && (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                          {acousticAwards.map((aw) => (
-                            <div
-                              key={aw.badge}
-                              className={`rounded-xl bg-gradient-to-br ${aw.color} border p-3 space-y-1`}
-                            >
-                              <div className="text-[11px] text-slate-300 flex items-center gap-1.5">
-                                <span>{aw.icon}</span>
-                                <span className="font-medium">{aw.badge}</span>
-                              </div>
-                              <div className="text-sm font-bold text-white truncate">{aw.winner}</div>
-                              <div className="text-[10px] text-slate-300/80 truncate">{aw.metric}</div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* 兼容旧战报（无 chapters 时才展示独立大事件时间线，避免与分幕重复） */}
-                      {safeDetail.aiReport &&
-                        (!safeDetail.aiReport.chapters || safeDetail.aiReport.chapters.length === 0) &&
-                        safeDetail.aiReport.events.length > 0 && (
-                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-2.5">
-                          <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                            <Activity className="w-4 h-4 text-sky-300" />
-                            本场大事件时间线
-                          </h4>
-                          <div className="space-y-1.5">
-                            {safeDetail.aiReport.events.map((ev, idx) => (
-                              <div
-                                key={`${ev.offsetSec}-${idx}`}
-                                className="flex items-start gap-2.5 p-2.5 rounded-xl bg-black/20 border border-white/5 hover:border-white/12 transition-colors"
-                              >
-                                <button
-                                  type="button"
-                                  disabled={!safeDetail.audioAvailable}
-                                  onClick={() => seekMainAudio(ev.offsetSec, true)}
-                                  className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/28 disabled:opacity-40 text-sky-300"
-                                  title={safeDetail.audioAvailable ? "点击从此处播放原声" : "完整录音已过期"}
+                      {/* 关键时间点折叠条（避免与正文重复占屏；展开可精准跳转与一键剪辑） */}
+                      {safeDetail.aiReport && safeDetail.aiReport.events.length > 0 && (
+                        <div className="rounded-2xl bg-white/[0.03] border border-white/8 overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setShowEventAnchors((v) => !v)}
+                            className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs text-slate-300 hover:bg-white/[0.03] transition-colors"
+                          >
+                            <span className="flex items-center gap-1.5 font-medium text-slate-200">
+                              <Activity className="w-3.5 h-3.5 text-sky-300" />
+                              关键时间点速跳 ({safeDetail.aiReport.events.length} 处)
+                            </span>
+                            <span className="flex items-center gap-1 text-[11px] text-slate-400">
+                              {showEventAnchors ? "收起" : "展开定位 / 剪辑"}
+                              {showEventAnchors ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                            </span>
+                          </button>
+                          {showEventAnchors && (
+                            <div className="px-4 pb-3.5 space-y-1.5 border-t border-white/6 pt-2.5">
+                              {safeDetail.aiReport.events.map((ev, idx) => (
+                                <div
+                                  key={`${ev.offsetSec}-${idx}`}
+                                  className="flex items-start gap-2.5 p-2 rounded-xl bg-black/20 border border-white/5 hover:border-white/12 transition-colors"
                                 >
-                                  ▶ {ev.timeLabel}
-                                </button>
-                                <div className="min-w-0 flex-1 text-xs">
-                                  <div className="flex items-center gap-2 flex-wrap">
-                                    <span className="font-medium text-white">{ev.title}</span>
-                                    {ev.mood && (
-                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-slate-300">
-                                        {ev.mood}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-slate-400 text-[11px] mt-0.5">{ev.description}</p>
-                                </div>
-                                {safeDetail.audioAvailable && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      openCustomClipAt(
-                                        Math.max(0, ev.offsetSec - 2),
-                                        ev.offsetSec + 12,
-                                        ev.title
-                                      )
-                                    }
-                                    className="shrink-0 p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200"
-                                    title="把这一段剪成高光"
+                                    disabled={!safeDetail.audioAvailable}
+                                    onClick={() => seekMainAudio(ev.offsetSec, true)}
+                                    className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/28 disabled:opacity-40 text-sky-300"
+                                    title={safeDetail.audioAvailable ? "点击从此处听原声" : "完整录音已过期"}
                                   >
-                                    <Scissors className="w-3.5 h-3.5" />
+                                    ▶ {ev.timeLabel}
                                   </button>
-                                )}
-                              </div>
-                            ))}
-                          </div>
+                                  <div className="min-w-0 flex-1 text-xs">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="font-medium text-white">{ev.title}</span>
+                                      {ev.mood && (
+                                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-white/8 text-slate-300">
+                                          {ev.mood}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {ev.description && (
+                                      <p className="text-slate-400 text-[11px] mt-0.5">
+                                        {ev.description}
+                                      </p>
+                                    )}
+                                  </div>
+                                  {safeDetail.audioAvailable && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        openCustomClipAt(
+                                          Math.max(0, ev.offsetSec - 2),
+                                          ev.offsetSec + 12,
+                                          ev.title
+                                        )
+                                      }
+                                      className="shrink-0 p-1.5 rounded-lg bg-white/5 hover:bg-amber-500/20 text-slate-400 hover:text-amber-200"
+                                      title="把这一段剪成高光"
+                                    >
+                                      <Scissors className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -2227,15 +2140,31 @@ export default function RecapTab({
                     </div>
                   )}
 
-                  {/* ==================== 分区 3：成员（个人画像 + 情绪分布 + 声学排行 + 接话榜） ==================== */}
+                  {/* ==================== 分区 3：成员（合并成员表现 + 情绪分布 + 默契接话榜） ==================== */}
                   {subTab === "members" && (
                     <div className="space-y-4">
+                      {/* 满足真实门槛才出现的紧凑趣闻条（绝不硬凑） */}
+                      {memberHighlights.length > 0 && (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {memberHighlights.map((item) => (
+                            <div
+                              key={item.label}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs ${item.tone}`}
+                            >
+                              <span>{item.icon}</span>
+                              <span className="opacity-75">{item.label}</span>
+                              <span className="font-semibold text-white">{item.value}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
                       {/* 全频道 6 维情绪构成分布 */}
                       {safeDetail.aiReport?.emotionBreakdown &&
                         safeDetail.aiReport.emotionBreakdown.length > 0 && (
                           <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
                             <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <h4 className="text-sm font-semibold text-white">💓 全场情绪构成分布</h4>
+                              <h4 className="text-sm font-semibold text-white">💓 全场情绪氛围</h4>
                               <span className="text-[11px] text-slate-400">
                                 点击任意情绪可直筛原声逐字稿
                               </span>
@@ -2269,87 +2198,114 @@ export default function RecapTab({
                           </div>
                         )}
 
-                      {/* 成员战报画像 */}
-                      {safeDetail.aiReport && safeDetail.aiReport.personas.length > 0 && (
-                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
-                          <h4 className="text-sm font-semibold text-white">🎭 成员战报画像</h4>
+                      {/* 合一的成员表现与点评（发言排行与 AI 点评融合，不再重复画两遍） */}
+                      <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
+                        <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
+                          <Flame className="w-4 h-4 text-sky-300" />
+                          成员表现与发言排行
+                        </h4>
+                        {mergedMembers.length === 0 ? (
+                          <p className="text-xs text-slate-500 py-6 text-center">
+                            本场暂未捕捉到有效人声
+                          </p>
+                        ) : (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            {safeDetail.aiReport.personas.map((p) => {
-                              const stat = safeDetail.speakerStats.find((s) => s.speaker === p.speaker);
-                              const spEmotions = safeDetail.aiReport?.speakerEmotions?.[p.speaker] || [];
+                            {mergedMembers.map(({ speaker, stat, persona }) => {
+                              const spEmotions = safeDetail.aiReport?.speakerEmotions?.[speaker] || [];
                               return (
                                 <div
-                                  key={p.speaker}
-                                  className="rounded-xl bg-black/25 border border-white/10 p-3.5 space-y-2"
+                                  key={speaker}
+                                  className="rounded-xl bg-black/25 border border-white/10 p-3.5 space-y-2.5"
                                 >
                                   <div className="flex items-start justify-between gap-2">
-                                    <div>
+                                    <div className="min-w-0">
                                       <div className="text-sm font-bold text-white flex items-center gap-1.5">
-                                        <span>{p.badge || "🎮"}</span>
-                                        <span>{p.speaker}</span>
+                                        {persona?.badge && <span>{persona.badge}</span>}
+                                        <span className="truncate">{speaker}</span>
                                       </div>
-                                      <div className="text-xs text-sky-300 font-medium mt-0.5">
-                                        「{p.title}」
-                                      </div>
+                                      {persona?.title && (
+                                        <div className="text-xs text-sky-300 font-medium mt-0.5">
+                                          「{persona.title}」
+                                        </div>
+                                      )}
                                     </div>
-                                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-slate-300 shrink-0">
-                                      {p.mood}
-                                    </span>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {persona?.mood && (
+                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-slate-300">
+                                          {persona.mood}
+                                        </span>
+                                      )}
+                                      {stat && (
+                                        <span
+                                          className="text-[11px] font-mono text-slate-300"
+                                          title={`平均音量 ${stat.avgDb}dB / 峰值 ${stat.peakDb}dB`}
+                                        >
+                                          {stat.speakingRatio}%
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
 
                                   {stat && (
-                                    <div className="flex items-center gap-2 flex-wrap text-[10px] text-slate-400">
-                                      <span>
-                                        发言 {fmtDur(stat.speakingSec)} · {stat.utteranceCount}句 ({stat.speakingRatio}%)
-                                      </span>
-                                      <span>·</span>
-                                      <span>均 {stat.avgDb}dB / 峰 {stat.peakDb}dB</span>
-                                      {stat.clippingCount > 0 && (
-                                        <span className="text-rose-300">🔥 爆麦 {stat.clippingCount} 次</span>
-                                      )}
+                                    <div className="space-y-1">
+                                      <div className="h-1.5 rounded-full bg-white/8 overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-full ${
+                                            stat.clippingCount >= 2
+                                              ? "bg-gradient-to-r from-amber-400 to-rose-500"
+                                              : "bg-gradient-to-r from-sky-400 to-indigo-400"
+                                          }`}
+                                          style={{ width: `${Math.max(4, stat.speakingRatio)}%` }}
+                                        />
+                                      </div>
+                                      <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-400">
+                                        <span>
+                                          发言 {fmtDur(stat.speakingSec)} · {stat.utteranceCount} 句
+                                        </span>
+                                        {stat.clippingCount > 0 && (
+                                          <span className="text-rose-300">
+                                            🔥 爆麦 {stat.clippingCount} 次
+                                          </span>
+                                        )}
+                                        {stat.overlapCount >= 10 && (
+                                          <span className="text-purple-300">⚡ 爱抢话</span>
+                                        )}
+                                      </div>
                                     </div>
                                   )}
 
                                   {spEmotions.length > 0 && (
-                                    <div className="space-y-1">
-                                      <div className="h-1.5 rounded-full overflow-hidden flex bg-white/8">
-                                        {spEmotions.map((em) => (
-                                          <div
-                                            key={em.key}
-                                            style={{ width: `${Math.max(5, em.percent)}%` }}
-                                            className={EMOTION_META[em.key].barClass}
-                                            title={`${em.label} ${em.percent}%`}
-                                          />
-                                        ))}
-                                      </div>
-                                      <div className="flex items-center gap-2 flex-wrap text-[10px] text-slate-400">
-                                        {spEmotions.slice(0, 3).map((em) => (
-                                          <span key={em.key}>
-                                            {EMOTION_META[em.key].emoji} {em.label} {em.percent}%
-                                          </span>
-                                        ))}
-                                      </div>
+                                    <div className="flex items-center gap-2 flex-wrap text-[10px] text-slate-400">
+                                      {spEmotions.slice(0, 3).map((em) => (
+                                        <span key={em.key}>
+                                          {EMOTION_META[em.key].emoji} {em.label} {em.percent}%
+                                        </span>
+                                      ))}
                                     </div>
                                   )}
 
-                                  {p.bestQuote && (
+                                  {persona?.bestQuote && (
                                     <div className="text-xs text-amber-200/95 bg-amber-500/10 border border-amber-400/20 rounded-lg px-2.5 py-1.5 italic">
-                                      “{p.bestQuote}”
+                                      “{persona.bestQuote}”
                                     </div>
                                   )}
 
-                                  <p className="text-xs text-slate-300 leading-relaxed">{p.roast}</p>
+                                  {persona?.roast && (
+                                    <p className="text-xs text-slate-300 leading-relaxed">
+                                      {persona.roast}
+                                    </p>
+                                  )}
 
-                                  {p.catchphrases.length > 0 && (
+                                  {persona && persona.catchphrases.length > 0 && (
                                     <div className="flex items-center gap-1 flex-wrap pt-0.5">
-                                      <span className="text-[10px] text-slate-500">口头禅:</span>
-                                      {p.catchphrases.map((c) => (
+                                      <span className="text-[10px] text-slate-500">常说:</span>
+                                      {persona.catchphrases.map((c) => (
                                         <button
                                           key={c}
                                           type="button"
-                                          onClick={() => handleWordClick(c, p.speaker)}
+                                          onClick={() => handleWordClick(c, speaker)}
                                           className="text-[10px] px-1.5 py-0.5 rounded bg-white/6 hover:bg-white/15 text-slate-300 transition-colors"
-                                          title={`点击检索 ${p.speaker} 说的「${c}」`}
+                                          title={`点击检索 ${speaker} 说的「${c}」`}
                                         >
                                           #{c}
                                         </button>
@@ -2360,87 +2316,38 @@ export default function RecapTab({
                               );
                             })}
                           </div>
-                        </div>
-                      )}
+                        )}
+                      </div>
 
-                      {/* 免费本地声学排行 + 互动接话 CP 榜 */}
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
-                          <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                            <Flame className="w-4 h-4 text-rose-300" />
-                            成员声学排行（零成本本地统计）
-                          </h4>
-                          {safeDetail.speakerStats.length === 0 ? (
-                            <p className="text-xs text-slate-500 py-4 text-center">本场未捕捉到有效人声</p>
-                          ) : (
-                            <div className="space-y-3">
-                              {safeDetail.speakerStats.map((s) => (
-                                <div key={s.speaker} className="space-y-1">
-                                  <div className="flex items-center justify-between gap-2 text-xs">
-                                    <span className="text-white font-medium truncate">{s.speaker}</span>
-                                    <span className="text-[11px] text-slate-300 shrink-0">
-                                      {fmtDur(s.speakingSec)} · {s.utteranceCount}句 ({s.speakingRatio}%)
-                                    </span>
-                                  </div>
-                                  <div className="h-1.5 rounded-full bg-white/8 overflow-hidden">
-                                    <div
-                                      className={`h-full rounded-full ${
-                                        s.clippingCount > 0
-                                          ? "bg-gradient-to-r from-amber-400 to-rose-500"
-                                          : "bg-gradient-to-r from-sky-400 to-indigo-400"
-                                      }`}
-                                      style={{ width: `${Math.max(4, s.speakingRatio)}%` }}
-                                    />
-                                  </div>
-                                  <div className="flex items-center gap-2.5 flex-wrap text-[10px] text-slate-400">
-                                    <span>均音 {s.avgDb}dB</span>
-                                    <span>峰值 {s.peakDb}dB</span>
-                                    {s.overlapCount > 0 && (
-                                      <span className="text-purple-300">⚡叠麦 {s.overlapCount}</span>
-                                    )}
-                                    {s.clippingCount > 0 && (
-                                      <span className="text-rose-300">🔥爆麦 {s.clippingCount}次</span>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
+                      {/* 频道接话默契榜 */}
+                      {safeDetail.interactions.length > 0 && (
                         <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
                           <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
                             <Users className="w-4 h-4 text-emerald-300" />
-                            频道接话关系榜（最佳捧哏 / 互怼 CP）
+                            接话默契榜
                           </h4>
-                          {safeDetail.interactions.length === 0 ? (
-                            <p className="text-xs text-slate-500 py-4 text-center">
-                              多人对话后自动统计谁最爱接谁的话
-                            </p>
-                          ) : (
-                            <div className="space-y-2">
-                              {safeDetail.interactions.slice(0, 6).map((pair) => (
-                                <div
-                                  key={`${pair.from}-${pair.to}`}
-                                  className="flex items-center justify-between gap-2 text-xs bg-black/20 rounded-xl px-3 py-2 border border-white/5"
-                                >
-                                  <span className="text-slate-200 truncate">
-                                    <span className="font-medium text-white">{pair.from}</span>
-                                    <span className="text-slate-500 mx-1.5">→</span>
-                                    <span className="font-medium text-emerald-300">{pair.to}</span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {safeDetail.interactions.slice(0, 6).map((pair) => (
+                              <div
+                                key={`${pair.from}-${pair.to}`}
+                                className="flex items-center justify-between gap-2 text-xs bg-black/20 rounded-xl px-3 py-2 border border-white/5"
+                              >
+                                <span className="text-slate-200 truncate">
+                                  <span className="font-medium text-white">{pair.from}</span>
+                                  <span className="text-slate-500 mx-1.5">→</span>
+                                  <span className="font-medium text-emerald-300">{pair.to}</span>
+                                </span>
+                                <span className="text-[11px] text-slate-400 shrink-0">
+                                  接话 <b className="text-white">{pair.replyCount}</b> 次 ·{" "}
+                                  <span className="text-sky-300">
+                                    {(pair.avgGapMs / 1000).toFixed(1)}s
                                   </span>
-                                  <span className="text-[11px] text-slate-400 shrink-0">
-                                    接话 <b className="text-white">{pair.replyCount}</b> 次 ·{" "}
-                                    <span className="text-sky-300">
-                                      {(pair.avgGapMs / 1000).toFixed(1)}s响应
-                                    </span>
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
                   )}
 
