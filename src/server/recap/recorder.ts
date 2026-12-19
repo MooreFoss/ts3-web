@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import OpusScript from "opusscript";
+import { OpusDecoder, type OpusDecodedAudio } from "opus-decoder";
 import {
   Client,
   generateIdentity,
@@ -70,7 +70,10 @@ const SPEECH_ACTIVE_THRESHOLD_DB = -52;
 interface SpeakerDecoderEntry {
   codec: number;
   channels: number;
-  decoder: OpusScript;
+  decoder: OpusDecoder<16000>;
+  ready: boolean;
+  freed: boolean;
+  pendingFrames: Uint8Array[];
 }
 
 interface ActiveUtteranceState {
@@ -226,25 +229,18 @@ function clampTs3Nickname(name: string): string {
   return out || "AI记录员";
 }
 
-/** 将 48kHz (1 或 2 声道) Int16 PCM 通过 3 点均值抗混叠降采样为 16kHz 单声道 */
-function downsample48kTo16kMono(pcm48k: Buffer, channels: number): number[] {
-  const bytesPerFrame = channels * 2;
-  const totalFrames = Math.floor(pcm48k.length / bytesPerFrame);
-  const outLen = Math.floor(totalFrames / 3);
-  const out: number[] = new Array(outLen);
-
-  for (let i = 0; i < outLen; i++) {
-    let acc = 0;
-    const baseFrame = i * 3;
-    for (let k = 0; k < 3; k++) {
-      const off = (baseFrame + k) * bytesPerFrame;
-      if (channels === 2) {
-        acc += (pcm48k.readInt16LE(off) + pcm48k.readInt16LE(off + 2)) * 0.5;
-      } else {
-        acc += pcm48k.readInt16LE(off);
-      }
-    }
-    out[i] = acc / 3;
+/** 将 opus-decoder 直接解出的 16kHz Float32 多声道帧转为单声道 Int16 样本数组 */
+function decodedFloat32ToMonoInt16(decoded: OpusDecodedAudio<16000>): number[] {
+  const { channelData, samplesDecoded } = decoded;
+  if (!samplesDecoded || channelData.length === 0) return [];
+  const ch0 = channelData[0];
+  const ch1 = channelData.length >= 2 ? channelData[1] : null;
+  const count = Math.min(samplesDecoded, ch0.length, ch1 ? ch1.length : samplesDecoded);
+  const out: number[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const f = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+    const clamped = f > 1 ? 1 : f < -1 ? -1 : f;
+    out[i] = Math.round(clamped * 32767);
   }
   return out;
 }
@@ -551,34 +547,16 @@ class RecapRecorderManager {
       if (v.codec !== Codec.OpusVoice && v.codec !== Codec.OpusMusic) return;
 
       const channels = v.codec === Codec.OpusMusic ? 2 : 1;
-      let decEntry = rec.decoders.get(v.clientID);
-      if (!decEntry || decEntry.codec !== v.codec) {
-        if (decEntry) {
-          try {
-            decEntry.decoder.delete();
-          } catch {
-            // ignore
-          }
-        }
-        const appMode =
-          v.codec === Codec.OpusMusic
-            ? OpusScript.Application.AUDIO
-            : OpusScript.Application.VOIP;
-        decEntry = {
-          codec: v.codec,
-          channels,
-          decoder: new OpusScript(48000, channels, appMode),
-        };
-        rec.decoders.set(v.clientID, decEntry);
-      }
+      const frame = new Uint8Array(v.data.buffer, v.data.byteOffset, v.data.byteLength).slice();
 
-      try {
-        const pcm48k = decEntry.decoder.decode(Buffer.from(v.data));
-        const samples16k = downsample48kTo16kMono(pcm48k, decEntry.channels);
-        let q = rec.sampleQueues.get(v.clientID);
+      const enqueueDecoded = (clientId: number, decoded: OpusDecodedAudio<16000>) => {
+        if (rec.closed || decoded.samplesDecoded <= 0) return;
+        const samples16k = decodedFloat32ToMonoInt16(decoded);
+        if (samples16k.length === 0) return;
+        let q = rec.sampleQueues.get(clientId);
         if (!q) {
           q = [];
-          rec.sampleQueues.set(v.clientID, q);
+          rec.sampleQueues.set(clientId, q);
         }
         // 队列上限 400ms (6400 samples) 防止网络突发堆积造成时间错位
         if (q.length > SAMPLES_PER_TICK * 20) {
@@ -587,8 +565,78 @@ class RecapRecorderManager {
         for (let i = 0; i < samples16k.length; i++) {
           q.push(samples16k[i]);
         }
+      };
+
+      let decEntry = rec.decoders.get(v.clientID);
+      if (!decEntry || decEntry.codec !== v.codec) {
+        if (decEntry) {
+          decEntry.freed = true;
+          decEntry.pendingFrames.length = 0;
+          if (decEntry.ready) {
+            try {
+              decEntry.decoder.free();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        try {
+          const decoder = new OpusDecoder({ sampleRate: 16000, channels });
+          const created: SpeakerDecoderEntry = {
+            codec: v.codec,
+            channels,
+            decoder,
+            ready: false,
+            freed: false,
+            pendingFrames: [frame],
+          };
+          rec.decoders.set(v.clientID, created);
+          decoder.ready
+            .then(() => {
+              if (rec.closed || created.freed) {
+                try {
+                  decoder.free();
+                } catch {
+                  // ignore
+                }
+                return;
+              }
+              created.ready = true;
+              const buffered = created.pendingFrames.splice(0);
+              for (const pkt of buffered) {
+                try {
+                  enqueueDecoded(v.clientID, decoder.decodeFrame(pkt));
+                } catch {
+                  // 忽略单个损坏/异常 Opus 包
+                }
+              }
+            })
+            .catch((initErr) => {
+              console.warn(`[Recap] 初始化 Opus 解码器失败 (clid=${v.clientID}):`, initErr);
+              created.freed = true;
+              if (rec.decoders.get(v.clientID) === created) {
+                rec.decoders.delete(v.clientID);
+              }
+            });
+        } catch (createErr) {
+          console.warn(`[Recap] 创建 Opus 解码器异常 (clid=${v.clientID}):`, createErr);
+        }
+        return;
+      }
+
+      if (!decEntry.ready) {
+        // 仅缓冲初始化毫秒级窗口内的最多 10 帧
+        if (decEntry.pendingFrames.length < 10) {
+          decEntry.pendingFrames.push(frame);
+        }
+        return;
+      }
+
+      try {
+        const decoded = decEntry.decoder.decodeFrame(frame);
+        enqueueDecoded(v.clientID, decoded);
       } catch {
-        // 丢弃损坏的单帧 Opus 包
+        // 丢弃损坏的单帧 Opus 包，绝不中断录制
       }
     });
 
@@ -1159,10 +1207,14 @@ class RecapRecorderManager {
 
       // 释放所有 WASM Opus 解码器
       for (const entry of rec.decoders.values()) {
-        try {
-          entry.decoder.delete();
-        } catch {
-          // ignore
+        entry.freed = true;
+        entry.pendingFrames.length = 0;
+        if (entry.ready) {
+          try {
+            entry.decoder.free();
+          } catch {
+            // ignore
+          }
         }
       }
       rec.decoders.clear();
