@@ -47,6 +47,8 @@ interface AudioBotErrorResponse {
 export class TS3AudioBotEngine implements AudioEngine {
   private lastNameChangeAt = 0;
   private lastNickname = "";
+  private pendingNickname: string | null = null;
+  private pendingNameTimer: ReturnType<typeof setTimeout> | null = null;
 
   private async request<T = unknown>(segments: string[], timeoutMs = 8000): Promise<T | null> {
     const settings = await getRuntimeSettings();
@@ -188,7 +190,10 @@ export class TS3AudioBotEngine implements AudioEngine {
     await this.request(["bot", "move", String(channelId)]);
   }
 
-  /** 按 UTF-8 字节数安全截断至 TS3 限制的 30 字节以内（中文每字 3 字节），并内置 3 秒节流防洪 */
+  /**
+   * 按 UTF-8 字节数安全截断至 TS3 限制的 30 字节以内（中文每字 3 字节）。
+   * 内置 3 秒尾随节流（trailing throttle）：3 秒内连续改名不会直接丢弃，而是在冷却结束后自动应用最后一次目标昵称。
+   */
   async setBotName(name: string): Promise<void> {
     const clean = name.trim();
     let trimmed = "";
@@ -197,15 +202,45 @@ export class TS3AudioBotEngine implements AudioEngine {
       trimmed += ch;
     }
     trimmed = trimmed.trim();
-    if (!trimmed || trimmed === this.lastNickname) return;
+    if (!trimmed) return;
 
-    const now = Date.now();
-    if (now - this.lastNameChangeAt < 3000) return;
+    // 记录最新目标昵称，取消旧的延迟任务
+    this.pendingNickname = trimmed;
+    if (this.pendingNameTimer) {
+      clearTimeout(this.pendingNameTimer);
+      this.pendingNameTimer = null;
+    }
 
+    if (trimmed === this.lastNickname) {
+      this.pendingNickname = null;
+      return;
+    }
+
+    const elapsed = Date.now() - this.lastNameChangeAt;
+    if (elapsed < 3000) {
+      const waitMs = Math.max(100, 3000 - elapsed + 50);
+      this.pendingNameTimer = setTimeout(() => {
+        this.pendingNameTimer = null;
+        const target = this.pendingNickname;
+        if (target && target !== this.lastNickname) {
+          this.applyBotNameNow(target).catch(() => {});
+        }
+      }, waitMs);
+      this.pendingNameTimer.unref?.();
+      return;
+    }
+
+    await this.applyBotNameNow(trimmed);
+  }
+
+  private async applyBotNameNow(trimmed: string): Promise<void> {
     try {
       await this.request(["bot", "name", trimmed]);
       this.lastNickname = trimmed;
-      this.lastNameChangeAt = now;
+      this.lastNameChangeAt = Date.now();
+      if (this.pendingNickname === trimmed) {
+        this.pendingNickname = null;
+      }
     } catch (err) {
       console.warn("[AudioBot] 更新昵称失败（可能触发 TS3 防洪或昵称冲突）:", err);
     }

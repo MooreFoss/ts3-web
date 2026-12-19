@@ -414,10 +414,12 @@ class MusicManager {
         this.currentTrack = null;
         this.status = "idle";
         this.broadcastState();
-        // 自动尝试队列中的下一首
+        // 自动尝试队列中的下一首；队列为空则恢复默认昵称与状态
         if (this.queue.length > 0) {
           this.advancing = false;
           await this.playNext(true);
+        } else {
+          this.resetBotPresence().catch(() => {});
         }
       }
     } finally {
@@ -494,6 +496,11 @@ class MusicManager {
 
     const song = await audioEngine.getSongStatus();
     if (!song) return;
+
+    // 首次连上 TS3AudioBot 且其处于空闲时，重置一次默认昵称与状态（清理重启前残留的旧歌名）
+    if (!prevConnected && this.botConnected && this.status === "idle" && !song.playing && !song.paused) {
+      this.resetBotPresence().catch(() => {});
+    }
 
     const elapsedMs = Date.now() - this.trackStartedAt;
 
