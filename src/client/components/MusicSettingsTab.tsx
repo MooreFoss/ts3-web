@@ -29,6 +29,15 @@ export default function MusicSettingsTab() {
   const [loudnessNormalization, setLoudnessNormalization] = useState(true);
   const [targetLoudnessLufs, setTargetLoudnessLufs] = useState(-16);
 
+  // 开黑日报 AI 多模态配置
+  const [recapAiBaseUrl, setRecapAiBaseUrl] = useState("");
+  const [recapAiApiKey, setRecapAiApiKey] = useState("");
+  const [recapAiAudioModel, setRecapAiAudioModel] = useState("gpt-6.3-astra");
+  const [recapAiSummaryModel, setRecapAiSummaryModel] = useState("gpt-6.3-astra");
+  const [recapBotNickname, setRecapBotNickname] = useState("🎙 AI记录员");
+  const [recapRetentionDays, setRecapRetentionDays] = useState(30);
+  const [testingAi, setTestingAi] = useState(false);
+
   // QQ 音乐扫码登录状态
   const [qqStatus, setQqStatus] = useState<{
     available: boolean;
@@ -65,6 +74,11 @@ export default function MusicSettingsTab() {
       setAutoPauseIdleSeconds(s.autoPauseIdleSeconds);
       setLoudnessNormalization(s.loudnessNormalization);
       setTargetLoudnessLufs(s.targetLoudnessLufs);
+      setRecapAiBaseUrl(s.recapAiBaseUrl || "");
+      setRecapAiAudioModel(s.recapAiAudioModel || "gpt-6.3-astra");
+      setRecapAiSummaryModel(s.recapAiSummaryModel || "gpt-6.3-astra");
+      setRecapBotNickname(s.recapBotNickname || "🎙 AI记录员");
+      setRecapRetentionDays(s.recapRetentionDays ?? 30);
       setQqStatus(qq);
       setNcmStatus(ncm);
     } catch (err) {
@@ -96,12 +110,18 @@ export default function MusicSettingsTab() {
         autoPauseIdleSeconds: Number(autoPauseIdleSeconds),
         loudnessNormalization,
         targetLoudnessLufs: Number(targetLoudnessLufs),
+        recapAiBaseUrl: recapAiBaseUrl.trim(),
+        recapAiAudioModel: recapAiAudioModel.trim() || "gpt-6.3-astra",
+        recapAiSummaryModel: recapAiSummaryModel.trim(),
+        recapBotNickname: recapBotNickname.trim() || "🎙 AI记录员",
+        recapRetentionDays: Number(recapRetentionDays) || 30,
       };
       // Cookie / Token 仅在用户输入新值时才覆盖，避免误清空
       if (ncmCookie.trim()) patch.ncmCookie = ncmCookie.trim();
       if (qqMusicCookie.trim()) patch.qqMusicCookie = qqMusicCookie.trim();
       if (bilibiliCookie.trim()) patch.bilibiliCookie = bilibiliCookie.trim();
       if (audioBotToken.trim()) patch.audioBotToken = audioBotToken.trim();
+      if (recapAiApiKey.trim()) patch.recapAiApiKey = recapAiApiKey.trim();
 
       const updated = await api.saveMusicSettings(patch);
       setSettings(updated);
@@ -109,6 +129,7 @@ export default function MusicSettingsTab() {
       setQqMusicCookie("");
       setBilibiliCookie("");
       setAudioBotToken("");
+      setRecapAiApiKey("");
       toast.success("设置已保存并立即生效");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "保存失败");
@@ -117,7 +138,9 @@ export default function MusicSettingsTab() {
     }
   }
 
-  async function clearCookieField(field: "ncmCookie" | "qqMusicCookie" | "bilibiliCookie") {
+  async function clearCookieField(
+    field: "ncmCookie" | "qqMusicCookie" | "bilibiliCookie" | "recapAiApiKey"
+  ) {
     try {
       const updated = await api.saveMusicSettings({ [field]: "" });
       setSettings(updated);
@@ -484,6 +507,96 @@ export default function MusicSettingsTab() {
             onClear={() => clearCookieField("bilibiliCookie")}
             placeholder="粘贴 SESSDATA 值或完整 Cookie（留空保持不变）"
           />
+        </div>
+
+        {/* 开黑日报多模态 AI 配置 */}
+        <div className="space-y-2.5 pt-3 border-t border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold text-sky-300 uppercase tracking-wider">
+              开黑日报 AI 多模态配置（OpenAI 兼容 input_audio）
+            </h4>
+            <button
+              type="button"
+              disabled={testingAi}
+              onClick={async () => {
+                setTestingAi(true);
+                try {
+                  const res = await api.testRecapAiApi();
+                  toast.success(`连接成功 (${res.model}, ${res.latencyMs}ms): ${res.reply}`);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "AI 连接测试失败");
+                } finally {
+                  setTestingAi(false);
+                }
+              }}
+              className="px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-200 text-[11px] flex items-center gap-1 transition-colors"
+            >
+              {testingAi && <Loader2 className="w-3 h-3 animate-spin" />}
+              测试 AI 连通性
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="AI Base URL">
+              <input
+                type="text"
+                value={recapAiBaseUrl}
+                onChange={(e) => setRecapAiBaseUrl(e.target.value)}
+                placeholder="https://api.example.com/v1"
+                className="input-dark"
+              />
+            </Field>
+            <Field label="旁听记录员昵称">
+              <input
+                type="text"
+                value={recapBotNickname}
+                onChange={(e) => setRecapBotNickname(e.target.value)}
+                placeholder="🎙 AI记录员"
+                className="input-dark"
+              />
+            </Field>
+          </div>
+
+          <CookieField
+            label="AI API Key（仅存服务端，不暴露前端）"
+            hint={settings?.recapAiApiKeyHint}
+            isSet={Boolean(settings?.recapAiApiKeySet)}
+            value={recapAiApiKey}
+            onChange={setRecapAiApiKey}
+            onClear={() => clearCookieField("recapAiApiKey")}
+            placeholder="粘贴 sk-...（留空保持当前配置或 .env 默认值）"
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Field label="原声理解模型 (input_audio)">
+              <input
+                type="text"
+                value={recapAiAudioModel}
+                onChange={(e) => setRecapAiAudioModel(e.target.value)}
+                placeholder="gpt-6.3-astra"
+                className="input-dark"
+              />
+            </Field>
+            <Field label="战报总结模型（留空同左）">
+              <input
+                type="text"
+                value={recapAiSummaryModel}
+                onChange={(e) => setRecapAiSummaryModel(e.target.value)}
+                placeholder="gpt-6.3-astra"
+                className="input-dark"
+              />
+            </Field>
+            <Field label="未星标录音保留天数">
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={recapRetentionDays}
+                onChange={(e) => setRecapRetentionDays(Number(e.target.value))}
+                className="input-dark"
+              />
+            </Field>
+          </div>
         </div>
 
         <div className="flex justify-end pt-2">

@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from "react";
-import { ListMusic, MessageSquare, Settings, Sparkles } from "lucide-react";
+import { AudioLines, ListMusic, MessageSquare, Settings, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import type { ClientInfo } from "@shared/types";
 import * as api from "@/lib/api";
@@ -7,6 +7,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { useChatMessages, useNotification, useTS3Data } from "@/hooks/use-ts3";
 import { useMusic } from "@/hooks/use-music";
 import { useVoice } from "@/hooks/use-voice";
+import { useRecap } from "@/hooks/use-recap";
 import LoginGate from "@/components/LoginGate";
 import AccountModal from "@/components/AccountModal";
 import Header from "@/components/Header";
@@ -17,9 +18,10 @@ import MessagePanel from "@/components/MessagePanel";
 import MusicPlayerBar from "@/components/MusicPlayerBar";
 import MusicQueueTab from "@/components/MusicQueueTab";
 import SoundboardTab from "@/components/SoundboardTab";
+import RecapTab from "@/components/RecapTab";
 import MusicSettingsTab from "@/components/MusicSettingsTab";
 
-type ActiveTab = "queue" | "soundboard" | "messages" | "settings";
+type ActiveTab = "queue" | "soundboard" | "recap" | "messages" | "settings";
 
 export default function App() {
   const auth = useAuth();
@@ -28,6 +30,7 @@ export default function App() {
   const chat = useChatMessages();
   const music = useMusic(auth.authenticated);
   const voice = useVoice(auth.authenticated);
+  const recap = useRecap(auth.authenticated);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("queue");
   const [selectedClient, setSelectedClient] = useState<ClientInfo | null>(null);
@@ -100,6 +103,8 @@ export default function App() {
       onMusicState: music.applyState,
       onMusicLibrary: music.setLibrary,
       onMusicHistory: music.setHistory,
+      onRecapStatus: recap.applyLiveStatus,
+      onRecapUpdated: recap.handleRecapUpdated,
     });
   }, [
     ts3,
@@ -107,6 +112,8 @@ export default function App() {
     music.applyState,
     music.setLibrary,
     music.setHistory,
+    recap.applyLiveStatus,
+    recap.handleRecapUpdated,
     voice.state.connected,
     voice.state.nickname,
     shouldAcceptIncoming,
@@ -227,6 +234,12 @@ export default function App() {
       label: "曲库与音效板",
       icon: <Sparkles className="w-4 h-4" />,
       badge: music.library.length || undefined,
+    },
+    {
+      id: "recap",
+      label: "开黑日报",
+      icon: <AudioLines className="w-4 h-4" />,
+      badge: recap.status.recording ? "REC" : recap.sessions.length || undefined,
     },
     {
       id: "messages",
@@ -369,7 +382,7 @@ export default function App() {
                       {tab.badge !== undefined && (
                         <span
                           className={`text-[10px] px-1.5 py-0.5 rounded-full ${
-                            tab.badge === "LIVE"
+                            tab.badge === "LIVE" || tab.badge === "REC"
                               ? "bg-rose-500/30 text-rose-200 animate-pulse"
                               : "bg-white/10 text-slate-300"
                           }`}
@@ -398,6 +411,30 @@ export default function App() {
                   onRefreshLibrary={music.refreshLibrary}
                   onStateChange={music.applyState}
                   onPlaySfx={music.playSfx}
+                />
+              )}
+              {activeTab === "recap" && (
+                <RecapTab
+                  status={recap.status}
+                  sessions={recap.sessions}
+                  dailyReports={recap.dailyReports}
+                  selectedId={recap.selectedId}
+                  detail={recap.detail}
+                  loadingList={recap.loadingList}
+                  loadingDetail={recap.loadingDetail}
+                  generatingDay={recap.generatingDay}
+                  channels={ts3.channels}
+                  preferredChannelId={voice.state.channelId}
+                  onSelectSession={recap.setSelectedId}
+                  onStartRecording={recap.startRecording}
+                  onStopRecording={recap.stopRecording}
+                  onTriggerAnalyze={recap.triggerAnalyze}
+                  onToggleStar={recap.toggleStar}
+                  onRenameSession={recap.renameSession}
+                  onDeleteSession={recap.removeSession}
+                  onImportHighlightToSfx={recap.importHighlightToSfx}
+                  onGenerateDaily={recap.generateDaily}
+                  onJumpToSettings={() => setActiveTab("settings")}
                 />
               )}
               {activeTab === "messages" && (

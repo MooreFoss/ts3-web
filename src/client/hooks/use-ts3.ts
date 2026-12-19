@@ -7,6 +7,7 @@ import type {
   HistoryItem,
   LibraryItem,
   MusicState,
+  RecapLiveStatus,
 } from "@shared/types";
 import * as api from "@/lib/api";
 
@@ -15,6 +16,16 @@ export interface SSEHandlers {
   onMusicState?: (state: MusicState) => void;
   onMusicLibrary?: (items: LibraryItem[]) => void;
   onMusicHistory?: (items: HistoryItem[]) => void;
+  onRecapStatus?: (status: RecapLiveStatus) => void;
+  onRecapUpdated?: (payload: {
+    sessionId?: string;
+    deletedSessionId?: string;
+    dayKey?: string;
+    aiStatus?: string;
+    aiProgress?: number;
+    aiStage?: string;
+    aiError?: string;
+  }) => void;
 }
 
 export function useTS3Data(enabled: boolean, notifyEnabled: boolean) {
@@ -119,6 +130,24 @@ export function useTS3Data(enabled: boolean, notifyEnabled: boolean) {
           if (data.level === "error") toast.error(data.message);
           else toast.info(data.message);
         }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener("recap_status", (e) => {
+      try {
+        const status = JSON.parse(e.data) as RecapLiveStatus;
+        handlersRef.current.onRecapStatus?.(status);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener("recap_updated", (e) => {
+      try {
+        const payload = JSON.parse(e.data) as Record<string, unknown>;
+        handlersRef.current.onRecapUpdated?.(payload as never);
       } catch {
         // ignore
       }

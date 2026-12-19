@@ -94,6 +94,12 @@ const settingsUpdateSchema = z.object({
   audioBotBaseUrl: z.string().optional(),
   audioBotToken: z.string().optional(),
   audioBotId: z.string().optional(),
+  recapAiBaseUrl: z.string().optional(),
+  recapAiApiKey: z.string().optional(),
+  recapAiAudioModel: z.string().optional(),
+  recapAiSummaryModel: z.string().optional(),
+  recapBotNickname: z.string().min(1).max(30).optional(),
+  recapRetentionDays: z.coerce.number().min(1).max(365).optional(),
 });
 
 export const musicRoutes = new Hono();

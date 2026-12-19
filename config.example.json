@@ -30,5 +30,15 @@
     "ffmpegPath": "ffmpeg",
     "maxUploadSizeMb": 100,
     "autoPauseIdleSeconds": 60
+  },
+  "recap": {
+    "aiBaseUrl": "",
+    "aiApiKey": "",
+    "aiAudioModel": "gpt-6.3-astra",
+    "aiSummaryModel": "",
+    "botNickname": "🎙 AI记录员",
+    "retentionDays": 30,
+    "autoStopIdleMinutes": 10,
+    "dayBoundaryHour": 5
   }
 }

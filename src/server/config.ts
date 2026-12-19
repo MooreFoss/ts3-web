@@ -63,6 +63,27 @@ const ConfigSchema = z.object({
       maxUploadSizeMb: 100,
       autoPauseIdleSeconds: 60,
     }),
+  recap: z
+    .object({
+      aiBaseUrl: z.string().default(""),
+      aiApiKey: z.string().default(""),
+      aiAudioModel: z.string().default("gpt-6.3-astra"),
+      aiSummaryModel: z.string().default(""),
+      botNickname: z.string().default("🎙 AI记录员"),
+      retentionDays: z.coerce.number().min(1).max(365).default(30),
+      autoStopIdleMinutes: z.coerce.number().min(1).max(180).default(10),
+      dayBoundaryHour: z.coerce.number().min(0).max(12).default(5),
+    })
+    .default({
+      aiBaseUrl: "",
+      aiApiKey: "",
+      aiAudioModel: "gpt-6.3-astra",
+      aiSummaryModel: "",
+      botNickname: "🎙 AI记录员",
+      retentionDays: 30,
+      autoStopIdleMinutes: 10,
+      dayBoundaryHour: 5,
+    }),
 });
 
 export type AppConfig = z.infer<typeof ConfigSchema>;
@@ -114,6 +135,17 @@ function loadBaseConfig(): AppConfig {
   if (process.env.YTDLP_PATH) parsed.music.ytDlpPath = process.env.YTDLP_PATH;
   if (process.env.FFMPEG_PATH) parsed.music.ffmpegPath = process.env.FFMPEG_PATH;
 
+  if (process.env.RECAP_AI_BASE_URL !== undefined) parsed.recap.aiBaseUrl = process.env.RECAP_AI_BASE_URL;
+  if (process.env.RECAP_AI_API_KEY !== undefined) parsed.recap.aiApiKey = process.env.RECAP_AI_API_KEY;
+  if (process.env.RECAP_AI_AUDIO_MODEL) parsed.recap.aiAudioModel = process.env.RECAP_AI_AUDIO_MODEL;
+  if (process.env.RECAP_AI_SUMMARY_MODEL !== undefined) parsed.recap.aiSummaryModel = process.env.RECAP_AI_SUMMARY_MODEL;
+  if (process.env.RECAP_BOT_NICKNAME) parsed.recap.botNickname = process.env.RECAP_BOT_NICKNAME;
+  if (process.env.RECAP_RETENTION_DAYS) parsed.recap.retentionDays = Number(process.env.RECAP_RETENTION_DAYS);
+  if (process.env.RECAP_IDLE_STOP_MINUTES) parsed.recap.autoStopIdleMinutes = Number(process.env.RECAP_IDLE_STOP_MINUTES);
+  if (process.env.RECAP_DAY_BOUNDARY_HOUR !== undefined) {
+    parsed.recap.dayBoundaryHour = Number(process.env.RECAP_DAY_BOUNDARY_HOUR);
+  }
+
   return parsed;
 }
 
@@ -145,6 +177,17 @@ export async function getRuntimeSettings() {
     audioBotBaseUrl: (s.audioBotBaseUrl || baseConfig.audioBot.baseUrl).replace(/\/+$/, ""),
     audioBotToken: s.audioBotToken || baseConfig.audioBot.token,
     audioBotId: s.audioBotId || baseConfig.audioBot.botId,
+    recapAiBaseUrl: (s.recapAiBaseUrl || baseConfig.recap.aiBaseUrl).replace(/\/+$/, ""),
+    recapAiApiKey: s.recapAiApiKey || baseConfig.recap.aiApiKey,
+    recapAiAudioModel: s.recapAiAudioModel || baseConfig.recap.aiAudioModel || "gpt-6.3-astra",
+    recapAiSummaryModel:
+      s.recapAiSummaryModel ||
+      baseConfig.recap.aiSummaryModel ||
+      s.recapAiAudioModel ||
+      baseConfig.recap.aiAudioModel ||
+      "gpt-6.3-astra",
+    recapBotNickname: s.recapBotNickname || baseConfig.recap.botNickname || "🎙 AI记录员",
+    recapRetentionDays: s.recapRetentionDays ?? baseConfig.recap.retentionDays,
   };
 }
 
@@ -168,6 +211,13 @@ export async function getPublicSettings(): Promise<MusicSettingsPublic> {
     audioBotBaseUrl: r.audioBotBaseUrl,
     audioBotTokenSet: Boolean(r.audioBotToken),
     audioBotId: r.audioBotId,
+    recapAiBaseUrl: r.recapAiBaseUrl,
+    recapAiApiKeySet: Boolean(r.recapAiApiKey),
+    recapAiApiKeyHint: maskSecret(r.recapAiApiKey),
+    recapAiAudioModel: r.recapAiAudioModel,
+    recapAiSummaryModel: r.recapAiSummaryModel,
+    recapBotNickname: r.recapBotNickname,
+    recapRetentionDays: r.recapRetentionDays,
   };
 }
 

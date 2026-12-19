@@ -2,6 +2,7 @@ import type {
   AuthStatus,
   ChannelInfo,
   ClientInfo,
+  DailyRecapReport,
   HistoryItem,
   LibraryCategory,
   LibraryItem,
@@ -14,6 +15,9 @@ import type {
   PlayMode,
   QqQrCheckResult,
   QqQrLoginSession,
+  RecapLiveStatus,
+  RecapSessionDetail,
+  RecapSessionListItem,
   SearchResult,
   StoredSettings,
   Track,
@@ -315,4 +319,110 @@ export function createNcmQrApi(): Promise<NcmQrSession> {
 
 export function checkNcmQrApi(key: string): Promise<NcmQrCheckResult> {
   return fetchJSON(`/api/music/ncm/qr/check?key=${encodeURIComponent(key)}`);
+}
+
+// ===== 开黑日报（录制 + 完整录音 + 多模态战报 + 高光剪辑） =====
+
+export async function fetchRecapStatus(): Promise<RecapLiveStatus> {
+  const data = await fetchJSON<{ status: RecapLiveStatus }>("/api/recap/status");
+  return data.status;
+}
+
+export async function startRecapRecording(payload: {
+  channelId?: string;
+  channelPassword?: string;
+}): Promise<RecapLiveStatus> {
+  const data = await fetchJSON<{ status: RecapLiveStatus }>("/api/recap/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return data.status;
+}
+
+export async function stopRecapRecording(): Promise<{
+  session: RecapSessionDetail;
+  status: RecapLiveStatus;
+}> {
+  return fetchJSON("/api/recap/stop", { method: "POST" });
+}
+
+export async function fetchRecapSessions(): Promise<{
+  sessions: RecapSessionListItem[];
+  dailyReports: DailyRecapReport[];
+}> {
+  return fetchJSON("/api/recap/sessions");
+}
+
+export async function fetchRecapSessionDetail(id: string): Promise<RecapSessionDetail> {
+  const data = await fetchJSON<{ session: RecapSessionDetail }>(
+    `/api/recap/sessions/${encodeURIComponent(id)}`
+  );
+  return data.session;
+}
+
+export async function analyzeRecapSessionApi(
+  id: string
+): Promise<{ started: boolean; session: RecapSessionDetail }> {
+  return fetchJSON(`/api/recap/sessions/${encodeURIComponent(id)}/analyze`, {
+    method: "POST",
+  });
+}
+
+export async function patchRecapSessionApi(
+  id: string,
+  patch: { title?: string; starred?: boolean }
+): Promise<RecapSessionDetail> {
+  const data = await fetchJSON<{ session: RecapSessionDetail }>(
+    `/api/recap/sessions/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }
+  );
+  return data.session;
+}
+
+export async function deleteRecapSessionApi(id: string): Promise<void> {
+  await fetchJSON(`/api/recap/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function importHighlightToSfxApi(
+  sessionId: string,
+  highlightId: string
+): Promise<{ item: LibraryItem; session: RecapSessionDetail }> {
+  return fetchJSON(
+    `/api/recap/sessions/${encodeURIComponent(sessionId)}/highlights/${encodeURIComponent(highlightId)}/to-sfx`,
+    { method: "POST" }
+  );
+}
+
+export async function generateDailyRecapApi(dayKey: string): Promise<DailyRecapReport> {
+  const data = await fetchJSON<{ report: DailyRecapReport }>(
+    `/api/recap/daily/${encodeURIComponent(dayKey)}/generate`,
+    { method: "POST" }
+  );
+  return data.report;
+}
+
+export async function testRecapAiApi(): Promise<{
+  ok: boolean;
+  model: string;
+  reply: string;
+  latencyMs: number;
+}> {
+  return fetchJSON("/api/recap/test-ai", { method: "POST" });
+}
+
+export function getRecapSessionAudioUrl(id: string, download = false): string {
+  return `/api/recap/sessions/${encodeURIComponent(id)}/audio${download ? "?download=1" : ""}`;
+}
+
+export function getRecapHighlightAudioUrl(
+  sessionId: string,
+  highlightId: string,
+  download = false
+): string {
+  return `/api/recap/sessions/${encodeURIComponent(sessionId)}/highlights/${encodeURIComponent(highlightId)}/audio${download ? "?download=1" : ""}`;
 }

@@ -175,3 +175,50 @@ export function libraryItemToTrack(item: LibraryItem, requestedBy: string): Trac
     addedAt: Date.now(),
   };
 }
+
+/** 将服务端已生成的本地音频文件（如开黑高光剪辑）直接导入音效板曲库 */
+export async function importServerFileToLibrary(
+  sourceFilePath: string,
+  options: { title: string; artist?: string; category?: LibraryCategory }
+): Promise<LibraryItem> {
+  if (!fs.existsSync(sourceFilePath)) {
+    throw new Error("源音频文件不存在");
+  }
+  const ext = path.extname(sourceFilePath).toLowerCase() || ".mp3";
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    throw new Error(`不支持导入的音频格式: ${ext}`);
+  }
+
+  const db = await getDb();
+  const id = crypto.randomUUID();
+  const storedName = `${id}${ext}`;
+  const fullPath = path.join(UPLOADS_DIR, storedName);
+  await fs.promises.copyFile(sourceFilePath, fullPath);
+
+  const stat = await fs.promises.stat(fullPath);
+  let duration = 0;
+  try {
+    const meta = await parseFile(fullPath);
+    if (meta.format.duration) duration = Math.round(meta.format.duration);
+  } catch {
+    // 忽略元数据解析异常
+  }
+
+  const item: LibraryItem = {
+    id,
+    title: options.title.trim() || "开黑高光",
+    artist: options.artist?.trim() || "开黑名场面",
+    category: options.category === "music" ? "music" : "sfx",
+    filename: storedName,
+    originalName: `${options.title.trim() || "highlight"}${ext}`,
+    mimeType: MIME_BY_EXT[ext] || "audio/mpeg",
+    size: stat.size,
+    duration,
+    createdAt: Date.now(),
+  };
+
+  db.data.library.push(item);
+  await db.write();
+  ts3Manager.broadcast("music_library", await listLibrary());
+  return item;
+}

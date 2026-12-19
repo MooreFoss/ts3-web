@@ -10,9 +10,11 @@ import { getDb, type StoredUser } from "./db.js";
 import { authRoutes } from "./routes/auth.js";
 import { ts3Routes } from "./routes/ts3.js";
 import { musicRoutes } from "./routes/music.js";
+import { recapRoutes } from "./routes/recap.js";
 import { musicManager } from "./music/manager.js";
 import { registerChatCommands } from "./music/commands.js";
 import { voiceSessionManager } from "./ts3-voice.js";
+import { cleanupExpiredRecapAudio } from "./recap/storage.js";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -21,6 +23,7 @@ const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 app.route("/api/auth", authRoutes);
 app.route("/api/ts3", ts3Routes);
 app.route("/api/music", musicRoutes);
+app.route("/api/recap", recapRoutes);
 
 app.get("/api/health", (c) => c.json({ ok: true, time: Date.now() }));
 
@@ -125,6 +128,13 @@ async function bootstrap() {
   await getDb();
   registerChatCommands();
   musicManager.start();
+  cleanupExpiredRecapAudio().catch((err) => {
+    console.warn("[Recap] 启动清理过期录音失败:", err);
+  });
+  const cleanupTimer = setInterval(() => {
+    cleanupExpiredRecapAudio().catch(() => {});
+  }, 6 * 3600 * 1000);
+  cleanupTimer.unref?.();
 
   const port = baseConfig.server.port;
   const server = serve(

@@ -137,6 +137,12 @@ export interface StoredSettings {
   audioBotBaseUrl?: string;
   audioBotToken?: string;
   audioBotId?: string;
+  recapAiBaseUrl?: string;
+  recapAiApiKey?: string;
+  recapAiAudioModel?: string;
+  recapAiSummaryModel?: string;
+  recapBotNickname?: string;
+  recapRetentionDays?: number;
 }
 
 /** 返回给前端展示的脱敏设置 */
@@ -157,6 +163,13 @@ export interface MusicSettingsPublic {
   audioBotBaseUrl: string;
   audioBotTokenSet: boolean;
   audioBotId: string;
+  recapAiBaseUrl: string;
+  recapAiApiKeySet: boolean;
+  recapAiApiKeyHint: string;
+  recapAiAudioModel: string;
+  recapAiSummaryModel: string;
+  recapBotNickname: string;
+  recapRetentionDays: number;
 }
 
 export interface UserPublic {
@@ -223,4 +236,232 @@ export interface NcmQrCheckResult {
   message: string;
   nickname?: string;
   loggedIn?: boolean;
+}
+
+// =====================================================================
+// 开黑日报（手动录制 + 完整录音归档 + 原生多模态总结 + 高光剪辑）
+// =====================================================================
+
+export type RecapAiStatus = "idle" | "analyzing" | "done" | "error";
+export type RecapHighlightCategory = "funny" | "rage" | "quote" | "chaos" | "moment";
+
+export interface RecapLiveStatus {
+  recording: boolean;
+  starting: boolean;
+  stopping: boolean;
+  sessionId: string | null;
+  channelId: string | null;
+  channelName: string | null;
+  botNickname: string;
+  startedAt: number | null;
+  startedBy: string | null;
+  elapsedSec: number;
+  activeSpeakers: string[];
+  utteranceCount: number;
+  currentDb: number;
+  peakDb: number;
+  aiConfigured: boolean;
+  aiAudioModel: string;
+  aiSummaryModel: string;
+  error?: string | null;
+}
+
+export interface RecapSpeakerStat {
+  speaker: string;
+  uid?: string;
+  speakingSec: number;
+  speakingRatio: number;
+  utteranceCount: number;
+  avgDb: number;
+  peakDb: number;
+  clippingCount: number;
+  overlapCount: number;
+}
+
+export interface RecapTimelinePoint {
+  offsetSec: number;
+  timestamp: number;
+  avgDb: number;
+  peakDb: number;
+  activeCount: number;
+  speakers: string[];
+  isHotspot: boolean;
+}
+
+export interface RecapInteractionPair {
+  from: string;
+  to: string;
+  replyCount: number;
+  avgGapMs: number;
+}
+
+export interface RecapUtterance {
+  id: string;
+  speaker: string;
+  uid?: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  avgDb: number;
+  peakDb: number;
+  isClipping: boolean;
+  isOverlap: boolean;
+  /** AI 原声理解补全的逐字稿（可选） */
+  text?: string;
+  /** AI 听出的真实情绪/语气标签（可选） */
+  emotion?: string;
+}
+
+export interface RecapSongMark {
+  offsetSec: number;
+  title: string;
+  artist: string;
+  requestedBy: string;
+  playedAt: number;
+}
+
+export interface RecapHighlight {
+  id: string;
+  title: string;
+  reason: string;
+  category: RecapHighlightCategory;
+  speakers: string[];
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  audioFile: string;
+  mimeType: string;
+  size: number;
+  /** 若已一键导入本地音效板，则记录对应的 LibraryItem ID */
+  importedSfxId?: string;
+}
+
+export interface RecapPersona {
+  speaker: string;
+  title: string;
+  badge: string;
+  mood: string;
+  catchphrases: string[];
+  bestQuote: string;
+  roast: string;
+}
+
+export interface RecapWordItem {
+  word: string;
+  weight: number;
+  speaker?: string;
+}
+
+export interface RecapEventItem {
+  offsetSec: number;
+  timeLabel: string;
+  title: string;
+  description: string;
+  mood: string;
+  speakers: string[];
+}
+
+export interface RecapTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  audioBatches: number;
+  effectiveAudioSec: number;
+}
+
+export interface RecapAiReport {
+  headline: string;
+  subtitle: string;
+  overallMood: string;
+  summary: string;
+  mvp?: {
+    speaker: string;
+    title: string;
+    reason: string;
+  };
+  events: RecapEventItem[];
+  personas: RecapPersona[];
+  wordCloud: RecapWordItem[];
+  speakerWords: Record<string, RecapWordItem[]>;
+  tokenUsage: RecapTokenUsage;
+  audioModel: string;
+  summaryModel: string;
+  generatedAt: number;
+}
+
+export interface RecapSessionListItem {
+  id: string;
+  /** 按凌晨 5 点切分的开黑日键 YYYY-MM-DD */
+  dayKey: string;
+  title: string;
+  channelId: string;
+  channelName: string;
+  startedBy: string;
+  startedAt: number;
+  endedAt: number;
+  durationSec: number;
+  effectiveSpeechSec: number;
+  speakerCount: number;
+  speakers: string[];
+  utteranceCount: number;
+  highlightCount: number;
+  audioSize: number;
+  audioAvailable: boolean;
+  starred: boolean;
+  aiStatus: RecapAiStatus;
+  aiProgress: number;
+  aiStage?: string;
+  aiError?: string;
+  headline?: string;
+  overallMood?: string;
+}
+
+export interface RecapSessionDetail extends RecapSessionListItem {
+  audioFile: string;
+  audioMimeType: string;
+  speakerStats: RecapSpeakerStat[];
+  timeline: RecapTimelinePoint[];
+  interactions: RecapInteractionPair[];
+  utterances: RecapUtterance[];
+  songMarks: RecapSongMark[];
+  highlights: RecapHighlight[];
+  aiReport?: RecapAiReport;
+}
+
+export interface DailyRecapReport {
+  dayKey: string;
+  sessionIds: string[];
+  sessionCount: number;
+  totalDurationSec: number;
+  totalEffectiveSpeechSec: number;
+  speakers: string[];
+  speakerStats: RecapSpeakerStat[];
+  headline: string;
+  subtitle: string;
+  overallMood: string;
+  summary: string;
+  mvp?: {
+    speaker: string;
+    title: string;
+    reason: string;
+  };
+  events: Array<{
+    sessionId: string;
+    sessionTitle: string;
+    offsetSec: number;
+    timeLabel: string;
+    title: string;
+    description: string;
+    mood: string;
+  }>;
+  personas: RecapPersona[];
+  wordCloud: RecapWordItem[];
+  songs: Array<{ title: string; artist: string; requestedBy: string; playedAt: number }>;
+  tokenUsage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  modelUsed: string;
+  generatedAt: number;
 }
