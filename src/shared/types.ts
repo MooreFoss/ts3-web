@@ -332,8 +332,27 @@ export interface RecapHighlight {
   audioFile: string;
   mimeType: string;
   size: number;
+  /** 是否为用户手动自定义剪辑的高光 */
+  custom?: boolean;
   /** 若已一键导入本地音效板，则记录对应的 LibraryItem ID */
   importedSfxId?: string;
+}
+
+export type RecapEmotionKey = "happy" | "rage" | "hype" | "sarcasm" | "emo" | "calm";
+
+export interface RecapEmotionShare {
+  key: RecapEmotionKey;
+  label: string;
+  count: number;
+  percent: number;
+}
+
+export interface RecapEmotionPoint {
+  offsetSec: number;
+  emotionKey: RecapEmotionKey;
+  emotionLabel: string;
+  speaker: string;
+  text: string;
 }
 
 export interface RecapPersona {
@@ -383,10 +402,48 @@ export interface RecapAiReport {
   personas: RecapPersona[];
   wordCloud: RecapWordItem[];
   speakerWords: Record<string, RecapWordItem[]>;
+  /** 全频道情绪占比分布 */
+  emotionBreakdown?: RecapEmotionShare[];
+  /** 每位成员的情绪构成分布 */
+  speakerEmotions?: Record<string, RecapEmotionShare[]>;
+  /** 时间轴上的情绪采样点（供心电图叠加展示） */
+  emotionTimeline?: RecapEmotionPoint[];
   tokenUsage: RecapTokenUsage;
   audioModel: string;
   summaryModel: string;
   generatedAt: number;
+}
+
+/** 断点续传缓存：每批原声理解完成后立即持久化，异常重试绝不重复消耗音频 Token */
+export interface RecapCachedAudioBatch {
+  batchIndex: number;
+  durationSec: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  entries: Array<{
+    origStartSec: number;
+    origEndSec: number;
+    speaker: string;
+    text: string;
+    emotion: string;
+  }>;
+  keywords: Array<{ word: string; weight: number; speaker?: string }>;
+  highlightCandidates: Array<{
+    origStartSec: number;
+    origEndSec: number;
+    title: string;
+    reason: string;
+    category: RecapHighlightCategory;
+    speakers: string[];
+  }>;
+}
+
+export interface RecapAiBatchCache {
+  audioModel: string;
+  totalBatches: number;
+  completed: Record<string, RecapCachedAudioBatch>;
+  updatedAt: number;
 }
 
 export interface RecapSessionListItem {
@@ -426,6 +483,8 @@ export interface RecapSessionDetail extends RecapSessionListItem {
   songMarks: RecapSongMark[];
   highlights: RecapHighlight[];
   aiReport?: RecapAiReport;
+  /** 断点续传与快速重写战报用的分段原声理解缓存 */
+  aiBatchCache?: RecapAiBatchCache;
 }
 
 export interface DailyRecapReport {

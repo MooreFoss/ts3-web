@@ -180,9 +180,9 @@ export function useRecap(enabled: boolean) {
     }
   }, [refreshList]);
 
-  const triggerAnalyze = useCallback(async (id: string) => {
+  const triggerAnalyze = useCallback(async (id: string, options?: { forceRestart?: boolean }) => {
     try {
-      const res = await api.analyzeRecapSessionApi(id);
+      const res = await api.analyzeRecapSessionApi(id, options);
       setDetail(res.session);
       setSessions((prev) =>
         prev.map((s) =>
@@ -191,9 +191,57 @@ export function useRecap(enabled: boolean) {
             : s
         )
       );
-      toast.info("已启动原声多模态分析与高光剪辑，请稍候...");
+      toast.info(
+        options?.forceRestart
+          ? "已清空缓存，正在重新听音分析..."
+          : "已启动原声多模态分析与高光剪辑，请稍候..."
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "启动 AI 分析失败");
+    }
+  }, []);
+
+  const createCustomHighlight = useCallback(
+    async (
+      sessionId: string,
+      payload: {
+        startSec: number;
+        endSec: number;
+        title: string;
+        reason?: string;
+        category?: "funny" | "rage" | "quote" | "chaos" | "moment";
+      }
+    ) => {
+      try {
+        const res = await api.createCustomHighlightApi(sessionId, payload);
+        setDetail((prev) => (prev?.id === sessionId ? res.session : prev));
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId ? { ...s, highlightCount: res.session.highlights.length } : s
+          )
+        );
+        toast.success(`已剪辑高光：「${res.highlight.title}」`);
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "自定义剪辑失败");
+        return false;
+      }
+    },
+    []
+  );
+
+  const deleteHighlight = useCallback(async (sessionId: string, highlightId: string) => {
+    try {
+      const updated = await api.deleteHighlightApi(sessionId, highlightId);
+      setDetail((prev) => (prev?.id === sessionId ? updated : prev));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId ? { ...s, highlightCount: updated.highlights.length } : s
+        )
+      );
+      toast.success("已删除该高光片段");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除高光失败");
     }
   }, []);
 
@@ -286,6 +334,8 @@ export function useRecap(enabled: boolean) {
     renameSession,
     removeSession,
     importHighlightToSfx,
+    createCustomHighlight,
+    deleteHighlight,
     generateDaily,
   };
 }

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -7,6 +8,7 @@ import { z } from "zod";
 import { getRequestUser, requireAuth } from "../auth.js";
 import { importServerFileToLibrary } from "../music/library.js";
 import { ts3Manager } from "../ts3.js";
+import { clipHighlightAudio } from "../recap/audio-utils.js";
 import {
   analyzeRecapSession,
   generateDailySummary,
@@ -18,6 +20,7 @@ import {
   getHighlightAudioPath,
   getRecapSession,
   getSessionAudioPath,
+  getSessionHighlightsDir,
   listDailyReports,
   listRecapSessions,
   saveRecapSession,
@@ -31,6 +34,15 @@ const startSchema = z.object({
 const patchSessionSchema = z.object({
   title: z.string().min(1).max(80).optional(),
   starred: z.boolean().optional(),
+});
+
+const customHighlightSchema = z.object({
+  startSec: z.coerce.number().min(0),
+  endSec: z.coerce.number().min(0.5),
+  title: z.string().min(1).max(40),
+  reason: z.string().max(120).optional(),
+  category: z.enum(["funny", "rage", "quote", "chaos", "moment"]).optional().default("moment"),
+  speakers: z.array(z.string()).optional(),
 });
 
 /** 通用音频流式响应（完整支持 HTTP Range 206 拖拽进度条与下载） */
@@ -138,7 +150,7 @@ recapRoutes.get("/sessions/:id", async (c) => {
   return c.json({ session });
 });
 
-/** 手动触发（或重新触发）AI 多模态原声分析 + 高光剪辑（异步执行，立即返回） */
+/** 手动触发（或重新触发）AI 多模态原声分析 + 高光剪辑（默认断点续传，可选 forceRestart 从头听音） */
 recapRoutes.post("/sessions/:id/analyze", async (c) => {
   const id = c.req.param("id");
   const session = await getRecapSession(id);
@@ -147,10 +159,17 @@ recapRoutes.post("/sessions/:id/analyze", async (c) => {
     return c.json({ error: "该场次正在分析中，请稍候" }, 409);
   }
 
-  // 立即更新为 analyzing 状态并在后台执行，避免公网 Nginx 反代长连接超时
+  let forceRestart = false;
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { forceRestart?: boolean };
+    forceRestart = Boolean(body?.forceRestart);
+  } catch {
+    // 兼容空 body 请求
+  }
+
   session.aiStatus = "analyzing";
   session.aiProgress = 5;
-  session.aiStage = "已提交分析任务...";
+  session.aiStage = forceRestart ? "正在清空缓存并重新听音..." : "已提交分析任务...";
   session.aiError = undefined;
   await saveRecapSession(session);
   ts3Manager.broadcast("recap_updated", {
@@ -160,11 +179,105 @@ recapRoutes.post("/sessions/:id/analyze", async (c) => {
     aiStage: session.aiStage,
   });
 
-  analyzeRecapSession(id).catch((err) => {
+  analyzeRecapSession(id, { forceRestart }).catch((err) => {
     console.error(`[Recap] 场次 ${id} AI 分析失败:`, err);
   });
 
   return c.json({ started: true, session }, 202);
+});
+
+/** 手动自定义剪辑一段高光音频（从完整录音按起止秒数精准截取，保留不受 AI 重写覆盖） */
+recapRoutes.post(
+  "/sessions/:id/highlights/custom",
+  zValidator("json", customHighlightSchema),
+  async (c) => {
+    const id = c.req.param("id");
+    const session = await getRecapSession(id);
+    if (!session) return c.json({ error: "找不到该录制场次" }, 404);
+    const audioPath = getSessionAudioPath(session);
+    if (!session.audioFile || !fs.existsSync(audioPath)) {
+      return c.json({ error: "完整录音文件不存在，无法剪辑" }, 400);
+    }
+
+    const body = c.req.valid("json");
+    if (body.endSec <= body.startSec) {
+      return c.json({ error: "结束时间必须大于开始时间" }, 400);
+    }
+    if (body.endSec - body.startSec > 45) {
+      return c.json({ error: "单段自定义高光最长支持 45 秒" }, 400);
+    }
+
+    try {
+      const hid = `hl-custom-${crypto.randomBytes(4).toString("hex")}`;
+      const highlightsDir = getSessionHighlightsDir(session.id);
+      const clipped = await clipHighlightAudio(
+        audioPath,
+        body.startSec,
+        body.endSec,
+        session.durationSec,
+        highlightsDir,
+        hid
+      );
+
+      // 自动推断这段时间内的发言人
+      const inferredSpeakers =
+        body.speakers && body.speakers.length > 0
+          ? body.speakers
+          : Array.from(
+              new Set(
+                session.utterances
+                  .filter((u) => u.endSec >= body.startSec && u.startSec <= body.endSec)
+                  .map((u) => u.speaker)
+              )
+            );
+
+      const user = getRequestUser(c);
+      const highlight = {
+        id: hid,
+        title: body.title.trim(),
+        reason:
+          body.reason?.trim() ||
+          `由 ${user?.username || "成员"} 手动精选剪辑`,
+        category: body.category,
+        speakers: inferredSpeakers,
+        startSec: clipped.startSec,
+        endSec: clipped.endSec,
+        durationSec: clipped.durationSec,
+        audioFile: clipped.audioFile,
+        mimeType: clipped.mimeType,
+        size: clipped.size,
+        custom: true,
+      };
+
+      session.highlights = [...session.highlights, highlight].sort(
+        (a, b) => a.startSec - b.startSec
+      );
+      session.highlightCount = session.highlights.length;
+      await saveRecapSession(session);
+      ts3Manager.broadcast("recap_updated", { sessionId: session.id });
+      return c.json({ highlight, session }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+);
+
+/** 删除单条高光片段及磁盘音频 */
+recapRoutes.delete("/sessions/:id/highlights/:hid", async (c) => {
+  const session = await getRecapSession(c.req.param("id"));
+  if (!session) return c.json({ error: "场次不存在" }, 404);
+  const hid = c.req.param("hid");
+  const idx = session.highlights.findIndex((h) => h.id === hid);
+  if (idx === -1) return c.json({ error: "高光片段不存在" }, 404);
+
+  const [removed] = session.highlights.splice(idx, 1);
+  session.highlightCount = session.highlights.length;
+  await fs.promises
+    .unlink(getHighlightAudioPath(session.id, removed.audioFile))
+    .catch(() => {});
+  await saveRecapSession(session);
+  ts3Manager.broadcast("recap_updated", { sessionId: session.id });
+  return c.json({ session });
 });
 
 /** 编辑场次标题或切换星标锁定（星标场次永久保留完整录音） */

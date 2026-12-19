@@ -433,6 +433,8 @@ export default function App() {
                   onRenameSession={recap.renameSession}
                   onDeleteSession={recap.removeSession}
                   onImportHighlightToSfx={recap.importHighlightToSfx}
+                  onCreateCustomHighlight={recap.createCustomHighlight}
+                  onDeleteHighlight={recap.deleteHighlight}
                   onGenerateDaily={recap.generateDaily}
                   onJumpToSettings={() => setActiveTab("settings")}
                 />

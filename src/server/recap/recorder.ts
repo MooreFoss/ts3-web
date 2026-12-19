@@ -510,8 +510,9 @@ class RecapRecorderManager {
     rec.mixTimer = setInterval(() => {
       if (rec.closed) return;
       const elapsedMs = performance.now() - rec.mixStartPerfMs;
-      const targetTicks = Math.max(rec.totalTicks + 1, Math.floor(elapsedMs / TICK_MS));
-      // 单次最多追补 6 帧 (120ms)，既保证严格对齐墙钟又防极端 GC 卡顿雪崩
+      const targetTicks = Math.floor(elapsedMs / TICK_MS);
+      if (targetTicks <= rec.totalTicks) return;
+      // 单次最多追补 6 帧 (120ms)，既保证严格 1:1 对齐墙钟又防极端 GC 卡顿雪崩
       const steps = Math.min(6, targetTicks - rec.totalTicks);
       for (let i = 0; i < steps; i++) {
         if (rec.closed) break;

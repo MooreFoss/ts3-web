@@ -362,11 +362,45 @@ export async function fetchRecapSessionDetail(id: string): Promise<RecapSessionD
 }
 
 export async function analyzeRecapSessionApi(
-  id: string
+  id: string,
+  options?: { forceRestart?: boolean }
 ): Promise<{ started: boolean; session: RecapSessionDetail }> {
   return fetchJSON(`/api/recap/sessions/${encodeURIComponent(id)}/analyze`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ forceRestart: Boolean(options?.forceRestart) }),
   });
+}
+
+export async function createCustomHighlightApi(
+  sessionId: string,
+  payload: {
+    startSec: number;
+    endSec: number;
+    title: string;
+    reason?: string;
+    category?: "funny" | "rage" | "quote" | "chaos" | "moment";
+  }
+): Promise<{ highlight: RecapSessionDetail["highlights"][number]; session: RecapSessionDetail }> {
+  return fetchJSON(
+    `/api/recap/sessions/${encodeURIComponent(sessionId)}/highlights/custom`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteHighlightApi(
+  sessionId: string,
+  highlightId: string
+): Promise<RecapSessionDetail> {
+  const data = await fetchJSON<{ session: RecapSessionDetail }>(
+    `/api/recap/sessions/${encodeURIComponent(sessionId)}/highlights/${encodeURIComponent(highlightId)}`,
+    { method: "DELETE" }
+  );
+  return data.session;
 }
 
 export async function patchRecapSessionApi(
