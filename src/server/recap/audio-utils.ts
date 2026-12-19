@@ -204,9 +204,21 @@ export interface CompactAudioSegmentMap {
   utteranceIds: string[];
 }
 
+export const DEFAULT_AUDIO_BATCH_MAX_SEC = 480;
+
+/** 获取当前生效的单批紧凑人声上限秒数（默认 480s = 8 分钟纯人声，可用环境变量微调） */
+export function getAudioBatchMaxSec(): number {
+  const raw = Number(process.env.RECAP_AUDIO_BATCH_MAX_SEC);
+  if (Number.isFinite(raw) && raw >= 8 && raw <= 900) {
+    return Math.round(raw);
+  }
+  return DEFAULT_AUDIO_BATCH_MAX_SEC;
+}
+
 export interface CompactAudioBatch {
   batchIndex: number;
-  wavBuffer: Buffer;
+  audioBuffer: Buffer;
+  format: "mp3" | "wav";
   durationSec: number;
   segments: CompactAudioSegmentMap[];
 }
@@ -221,12 +233,13 @@ export interface CompactAudioBatchPlan {
 
 /**
  * 仅根据说话段元数据规划全部紧凑人声批次（纯内存元数据计算，不解码音频文件）：
- * 无论录 10 分钟还是通宵 12 小时，规划阶段零内存开销，且支持后续按需只解码缺失的单个批次！
+ * 默认每批 ≤ 480 秒纯人声（约等于 20~30 分钟实战开黑），无论录 10 分钟还是通宵 12 小时，
+ * 规划阶段零内存开销，且支持录制中随录随处理与停录后按需补批！
  */
 export function planCompactAudioBatches(
   totalDurationSec: number,
   utterances: RecapUtterance[],
-  maxBatchSec = 150
+  maxBatchSec = DEFAULT_AUDIO_BATCH_MAX_SEC
 ): CompactAudioBatchPlan[] {
   const totalSec = Math.max(0, totalDurationSec);
   if (totalSec <= 0.5) return [];
@@ -420,8 +433,137 @@ async function decodeAudioWindowToPcm16k(
   });
 }
 
-/** 按需从音频文件精准提取单批紧凑 16kHz WAV（每批仅占几 MB 内存，用完即 GC） */
-export async function extractSingleCompactBatchWav(
+/**
+ * 将内存中的 16kHz 单声道 Int16 PCM 编码为 32kbps 单声道 MP3（体积比 WAV 小 ~8 倍，大幅加速上传）；
+ * 若宿主机未安装 ffmpeg 或编码失败，自动无感回退为 16kHz WAV。
+ */
+export async function encodePcm16kBufferToAudio(
+  pcmAll: Buffer
+): Promise<{ buffer: Buffer; format: "mp3" | "wav" }> {
+  const wavFallback = () => ({
+    buffer: Buffer.concat([buildWavHeader(pcmAll.length), pcmAll]),
+    format: "wav" as const,
+  });
+  if (!hasFfmpeg() || pcmAll.length === 0) {
+    return wavFallback();
+  }
+  try {
+    const mp3Buffer = await new Promise<Buffer>((resolve, reject) => {
+      const proc = spawn(
+        baseConfig.music.ffmpegPath || "ffmpeg",
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          String(RECORDER_SAMPLE_RATE),
+          "-ac",
+          "1",
+          "-i",
+          "pipe:0",
+          "-codec:a",
+          "libmp3lame",
+          "-b:a",
+          "32k",
+          "-ac",
+          "1",
+          "-ar",
+          String(RECORDER_SAMPLE_RATE),
+          "-f",
+          "mp3",
+          "pipe:1",
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] }
+      );
+      const chunks: Buffer[] = [];
+      let stderr = "";
+      proc.stdout.on("data", (c: Buffer) => chunks.push(c));
+      proc.stderr.on("data", (c: Buffer) => {
+        stderr += c.toString("utf-8");
+        if (stderr.length > 1000) stderr = stderr.slice(-1000);
+      });
+      proc.stdin.on("error", () => {
+        // 忽略子进程提前退出引发的 EPIPE
+      });
+      proc.on("error", reject);
+      proc.on("close", (code) => {
+        if (code === 0 && chunks.length > 0) {
+          resolve(Buffer.concat(chunks));
+        } else {
+          reject(new Error(`ffmpeg mp3 内存编码失败 (${code}): ${stderr.trim()}`));
+        }
+      });
+      proc.stdin.end(pcmAll);
+    });
+    return { buffer: mp3Buffer, format: "mp3" };
+  } catch (err) {
+    console.warn("[Recap] MP3 压缩失败，回退 WAV 传输:", err);
+    return wavFallback();
+  }
+}
+
+/**
+ * 录制中专用：直接从正在顺序追加写入的 raw.pcm 中按字节偏移精准提取已封口的单批紧凑音频。
+ * 文件读取仅耗时几毫秒并立即关闭句柄，随后在内存中压缩为 MP3/WAV，不干扰录音写入也不阻塞停录封装。
+ */
+export async function extractCompactBatchFromPcmFile(
+  pcmPath: string,
+  plan: CompactAudioBatchPlan
+): Promise<CompactAudioBatch> {
+  const gapSamples = Math.round(0.35 * RECORDER_SAMPLE_RATE);
+  const gapBuf = Buffer.alloc(gapSamples * RECORDER_BYTES_PER_SAMPLE);
+
+  const chunks: Buffer[] = [];
+  const actualSegments: CompactAudioSegmentMap[] = [];
+  let curSec = 0;
+
+  const fh = await fs.promises.open(pcmPath, "r");
+  try {
+    const stat = await fh.stat();
+    const fileSize = stat.size;
+    for (const seg of plan.segments) {
+      const sByte = Math.min(fileSize, Math.max(0, Math.floor(seg.origStartSec * RECORDER_SAMPLE_RATE) * 2));
+      const eByte = Math.min(fileSize, Math.max(sByte, Math.ceil(seg.origEndSec * RECORDER_SAMPLE_RATE) * 2));
+      // 确保按 2 字节对齐
+      const len = Math.floor((eByte - sByte) / 2) * 2;
+      if (len <= 0) continue;
+      const slice = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(slice, 0, len, sByte);
+      const validLen = Math.floor(bytesRead / 2) * 2;
+      if (validLen <= 0) continue;
+      const validSlice = validLen === len ? slice : slice.subarray(0, validLen);
+      if (chunks.length > 0) {
+        chunks.push(gapBuf);
+        curSec += 0.35;
+      }
+      const dur = validSlice.length / RECORDER_BYTES_PER_SEC;
+      actualSegments.push({
+        ...seg,
+        compactStartSec: Number(curSec.toFixed(2)),
+        compactEndSec: Number((curSec + dur).toFixed(2)),
+      });
+      chunks.push(validSlice);
+      curSec += dur;
+    }
+  } finally {
+    await fh.close();
+  }
+
+  const pcmAll = Buffer.concat(chunks);
+  const encoded = await encodePcm16kBufferToAudio(pcmAll);
+  return {
+    batchIndex: plan.batchIndex,
+    audioBuffer: encoded.buffer,
+    format: encoded.format,
+    durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
+    segments: actualSegments,
+  };
+}
+
+/** 按需从存档音频文件精准提取单批紧凑音频（优先 32k MP3，无 ffmpeg 回退 WAV） */
+export async function extractSingleCompactBatchAudio(
   audioPath: string,
   plan: CompactAudioBatchPlan
 ): Promise<CompactAudioBatch> {
@@ -432,9 +574,9 @@ export async function extractSingleCompactBatchWav(
   const actualSegments: CompactAudioSegmentMap[] = [];
   let curSec = 0;
 
-  // 若整批窗口跨度 ≤ 6 分钟，一次窗口解码后内存切段更快；若跨度很大（中间静默很久），按段定点解码防大窗占内存
+  // 若整批窗口跨度 ≤ 20 分钟，一次窗口解码后内存切段更快；若跨度很大（中间静默很久），按段定点解码防大窗占内存
   const spanWindow = plan.windowEndSec - plan.windowStartSec;
-  if (spanWindow <= 360) {
+  if (spanWindow <= 1200) {
     const windowPcm = await decodeAudioWindowToPcm16k(
       audioPath,
       plan.windowStartSec,
@@ -480,10 +622,11 @@ export async function extractSingleCompactBatchWav(
   }
 
   const pcmAll = Buffer.concat(chunks);
-  const wavBuffer = Buffer.concat([buildWavHeader(pcmAll.length), pcmAll]);
+  const encoded = await encodePcm16kBufferToAudio(pcmAll);
   return {
     batchIndex: plan.batchIndex,
-    wavBuffer,
+    audioBuffer: encoded.buffer,
+    format: encoded.format,
     durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
     segments: actualSegments,
   };
@@ -496,7 +639,7 @@ export async function extractSingleCompactBatchWav(
 export function buildCompactAudioBatches(
   pcm16k: Buffer,
   utterances: RecapUtterance[],
-  maxBatchSec = 150
+  maxBatchSec = DEFAULT_AUDIO_BATCH_MAX_SEC
 ): CompactAudioBatch[] {
   const totalSec = pcm16k.length / RECORDER_BYTES_PER_SEC;
   if (totalSec <= 0.5) return [];
@@ -572,7 +715,8 @@ export function buildCompactAudioBatches(
     const wavBuffer = Buffer.concat([buildWavHeader(pcmAll.length), pcmAll]);
     batches.push({
       batchIndex: batches.length,
-      wavBuffer,
+      audioBuffer: wavBuffer,
+      format: "wav",
       durationSec: Number((pcmAll.length / RECORDER_BYTES_PER_SEC).toFixed(2)),
       segments: curSegments,
     });

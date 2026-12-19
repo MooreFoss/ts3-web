@@ -263,6 +263,18 @@ export interface RecapLiveStatus {
   aiConfigured: boolean;
   aiAudioModel: string;
   aiSummaryModel: string;
+  /** 本场是否开启随录随处理（每满 8 分钟纯人声自动后台流式听音） */
+  liveAiEnabled?: boolean;
+  /** 录制中已在后台完成听音的批次数 */
+  liveProcessedBatches?: number;
+  /** 录制中正在后台听音中的批次数 */
+  liveInFlightBatches?: number;
+  /** 当前尚未达到单批时长、正在累积中的有效人声秒数 */
+  liveQueuedSpeechSec?: number;
+  /** 单批触发听音的目标纯人声秒数（默认 480s） */
+  liveBatchTargetSec?: number;
+  /** 录制中后台听音最近一次非致命异常（不影响录制，停录后仍可自动补跑） */
+  liveAiLastError?: string | null;
   error?: string | null;
 }
 
@@ -390,11 +402,23 @@ export interface RecapTokenUsage {
   effectiveAudioSec: number;
 }
 
+export interface RecapStoryChapter {
+  title: string;
+  startSec: number;
+  endSec: number;
+  timeRange: string;
+  mood: string;
+  summary: string;
+  highlightNote?: string;
+}
+
 export interface RecapAiReport {
   headline: string;
   subtitle: string;
   overallMood: string;
   summary: string;
+  /** 按剧情起伏拆分的整晚分幕章节（支持点击直跳对应时间播放） */
+  chapters?: RecapStoryChapter[];
   mvp?: {
     speaker: string;
     title: string;
@@ -445,6 +469,8 @@ export interface RecapCachedAudioBatch {
 
 export interface RecapAiBatchCache {
   audioModel: string;
+  /** 生成该缓存时的单批纯人声上限秒数（兼容旧 150s 缓存与新 480s 缓存） */
+  maxBatchSec?: number;
   totalBatches: number;
   completed: Record<string, RecapCachedAudioBatch>;
   updatedAt: number;

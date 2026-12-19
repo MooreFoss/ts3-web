@@ -331,6 +331,7 @@ export async function fetchRecapStatus(): Promise<RecapLiveStatus> {
 export async function startRecapRecording(payload: {
   channelId?: string;
   channelPassword?: string;
+  liveAi?: boolean;
 }): Promise<RecapLiveStatus> {
   const data = await fetchJSON<{ status: RecapLiveStatus }>("/api/recap/start", {
     method: "POST",

@@ -208,11 +208,13 @@ export function useRecap(enabled: boolean) {
     [refreshList, loadDetail, setSelectedId]
   );
 
-  const startRecording = useCallback(async (channelId?: string) => {
+  const startRecording = useCallback(async (channelId?: string, liveAi?: boolean) => {
     try {
-      const next = await api.startRecapRecording({ channelId });
+      const next = await api.startRecapRecording({ channelId, liveAi });
       setStatus(next);
-      toast.success(`已开启录制：${next.channelName || "当前频道"}`);
+      toast.success(
+        `已开启录制：${next.channelName || "当前频道"}${next.liveAiEnabled ? "（已启用随录随处理）" : ""}`
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "开启录制失败");
     }
@@ -226,7 +228,11 @@ export function useRecap(enabled: boolean) {
       setSelectedId(res.session.id);
       setDetail(res.session);
       await refreshList();
-      toast.success("已停止录制，完整录音与声学统计已保存（可随时点击生成 AI 战报）");
+      toast.success(
+        res.session.aiStatus === "analyzing"
+          ? "已停止录制，正在自动收尾尾批并生成 AI 战报..."
+          : "已停止录制，完整录音与声学统计已保存（可随时点击生成 AI 战报）"
+      );
       return res.session;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "停止录制失败");

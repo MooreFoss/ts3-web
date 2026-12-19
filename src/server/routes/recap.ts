@@ -30,6 +30,7 @@ import {
 const startSchema = z.object({
   channelId: z.string().optional(),
   channelPassword: z.string().optional(),
+  liveAi: z.boolean().optional(),
 });
 
 const patchSessionSchema = z.object({
@@ -121,6 +122,7 @@ recapRoutes.post("/start", zValidator("json", startSchema), async (c) => {
       channelId: body.channelId,
       channelPassword: body.channelPassword,
       startedBy: user?.username || "Web用户",
+      liveAi: body.liveAi,
     });
     return c.json({ status });
   } catch (err) {
